@@ -1,0 +1,509 @@
+import { describe, test, expect, mock, beforeEach, spyOn } from 'bun:test';
+import { createMockLogger } from '../test/mocks/logger';
+
+const mockLogger = createMockLogger();
+mock.module('@archon/paths', () => ({
+  createLogger: mock(() => mockLogger),
+}));
+
+// Create mock query function
+const mockQuery = mock(async function* () {
+  // Empty generator by default
+});
+
+// Mock the claude-agent-sdk
+mock.module('@anthropic-ai/claude-agent-sdk', () => ({
+  query: mockQuery,
+}));
+
+import { ClaudeClient } from './claude';
+
+describe('ClaudeClient', () => {
+  let client: ClaudeClient;
+
+  beforeEach(() => {
+    client = new ClaudeClient();
+    mockQuery.mockClear();
+    mockLogger.info.mockClear();
+    mockLogger.warn.mockClear();
+    mockLogger.error.mockClear();
+    mockLogger.debug.mockClear();
+  });
+
+  describe('constructor', () => {
+    test('throws when running as root (UID 0)', () => {
+      const spy = spyOn(process, 'getuid').mockReturnValue(0);
+      expect(() => new ClaudeClient()).toThrow(
+        'does not support bypassPermissions when running as root'
+      );
+      spy.mockRestore();
+    });
+
+    test('does not throw for non-root user', () => {
+      const spy = spyOn(process, 'getuid').mockReturnValue(1000);
+      expect(() => new ClaudeClient()).not.toThrow();
+      spy.mockRestore();
+    });
+  });
+
+  describe('getType', () => {
+    test('returns claude', () => {
+      expect(client.getType()).toBe('claude');
+    });
+  });
+
+  describe('sendQuery', () => {
+    test('yields text events from assistant messages', async () => {
+      mockQuery.mockImplementation(async function* () {
+        yield {
+          type: 'assistant',
+          message: {
+            content: [{ type: 'text', text: 'Hello, world!' }],
+          },
+        };
+      });
+
+      const chunks = [];
+      for await (const chunk of client.sendQuery('test prompt', '/workspace')) {
+        chunks.push(chunk);
+      }
+
+      expect(chunks).toHaveLength(1);
+      expect(chunks[0]).toEqual({ type: 'assistant', content: 'Hello, world!' });
+    });
+
+    test('yields tool events from tool_use blocks', async () => {
+      mockQuery.mockImplementation(async function* () {
+        yield {
+          type: 'assistant',
+          message: {
+            content: [
+              {
+                type: 'tool_use',
+                name: 'Bash',
+                input: { command: 'npm test' },
+              },
+            ],
+          },
+        };
+      });
+
+      const chunks = [];
+      for await (const chunk of client.sendQuery('test prompt', '/workspace')) {
+        chunks.push(chunk);
+      }
+
+      expect(chunks).toHaveLength(1);
+      expect(chunks[0]).toEqual({
+        type: 'tool',
+        toolName: 'Bash',
+        toolInput: { command: 'npm test' },
+      });
+    });
+
+    test('yields result event with session ID', async () => {
+      mockQuery.mockImplementation(async function* () {
+        yield {
+          type: 'result',
+          session_id: 'session-123-abc',
+        };
+      });
+
+      const chunks = [];
+      for await (const chunk of client.sendQuery('test prompt', '/workspace')) {
+        chunks.push(chunk);
+      }
+
+      expect(chunks).toHaveLength(1);
+      expect(chunks[0]).toEqual({ type: 'result', sessionId: 'session-123-abc' });
+    });
+
+    test('yields result with structuredOutput when SDK result has structured_output', async () => {
+      mockQuery.mockImplementation(async function* () {
+        yield {
+          type: 'result',
+          session_id: 'sid-structured',
+          structured_output: { type: 'BUG', severity: 'high' },
+        };
+      });
+
+      const chunks = [];
+      for await (const chunk of client.sendQuery('test prompt', '/workspace')) {
+        chunks.push(chunk);
+      }
+
+      expect(chunks).toHaveLength(1);
+      expect(chunks[0]).toEqual({
+        type: 'result',
+        sessionId: 'sid-structured',
+        structuredOutput: { type: 'BUG', severity: 'high' },
+      });
+    });
+
+    test('yields result without structuredOutput when SDK result has no structured_output', async () => {
+      mockQuery.mockImplementation(async function* () {
+        yield {
+          type: 'result',
+          session_id: 'sid-plain',
+        };
+      });
+
+      const chunks = [];
+      for await (const chunk of client.sendQuery('test prompt', '/workspace')) {
+        chunks.push(chunk);
+      }
+
+      expect(chunks).toHaveLength(1);
+      expect(chunks[0]).toMatchObject({ type: 'result', sessionId: 'sid-plain' });
+      expect(chunks[0]).not.toHaveProperty('structuredOutput');
+    });
+
+    test('handles multiple content blocks in one message', async () => {
+      mockQuery.mockImplementation(async function* () {
+        yield {
+          type: 'assistant',
+          message: {
+            content: [
+              { type: 'text', text: 'I will run a command.' },
+              { type: 'tool_use', name: 'Bash', input: { command: 'ls' } },
+              { type: 'text', text: 'Command completed.' },
+            ],
+          },
+        };
+      });
+
+      const chunks = [];
+      for await (const chunk of client.sendQuery('test prompt', '/workspace')) {
+        chunks.push(chunk);
+      }
+
+      expect(chunks).toHaveLength(3);
+      expect(chunks[0]).toEqual({ type: 'assistant', content: 'I will run a command.' });
+      expect(chunks[1]).toEqual({ type: 'tool', toolName: 'Bash', toolInput: { command: 'ls' } });
+      expect(chunks[2]).toEqual({ type: 'assistant', content: 'Command completed.' });
+    });
+
+    test('passes correct options to SDK', async () => {
+      mockQuery.mockImplementation(async function* () {
+        // Empty generator
+      });
+
+      // Consume the generator
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+      for await (const _ of client.sendQuery('my prompt', '/my/workspace', undefined, {
+        model: 'sonnet',
+      })) {
+        // consume
+      }
+
+      expect(mockQuery).toHaveBeenCalledWith({
+        prompt: 'my prompt',
+        options: expect.objectContaining({
+          cwd: '/my/workspace',
+          model: 'sonnet',
+          permissionMode: 'bypassPermissions',
+        }),
+      });
+    });
+
+    test('omits persistSession from SDK options by default', async () => {
+      mockQuery.mockImplementation(async function* () {
+        // Empty generator
+      });
+
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+      for await (const _ of client.sendQuery('test', '/workspace')) {
+        // consume
+      }
+
+      expect(mockQuery).toHaveBeenCalledTimes(1);
+      const callArgs = mockQuery.mock.calls[0][0] as { options: Record<string, unknown> };
+      expect(callArgs.options).not.toHaveProperty('persistSession');
+    });
+
+    test('passes persistSession: true when explicitly requested', async () => {
+      mockQuery.mockImplementation(async function* () {
+        // Empty generator
+      });
+
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+      for await (const _ of client.sendQuery('test', '/workspace', undefined, {
+        persistSession: true,
+      })) {
+        // consume
+      }
+
+      expect(mockQuery).toHaveBeenCalledWith({
+        prompt: 'test',
+        options: expect.objectContaining({
+          persistSession: true,
+        }),
+      });
+    });
+
+    test('passes resume option when resumeSessionId provided', async () => {
+      mockQuery.mockImplementation(async function* () {
+        // Empty generator
+      });
+
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+      for await (const _ of client.sendQuery('prompt', '/workspace', 'session-to-resume')) {
+        // consume
+      }
+
+      expect(mockQuery).toHaveBeenCalledWith({
+        prompt: 'prompt',
+        options: expect.objectContaining({
+          cwd: '/workspace',
+          resume: 'session-to-resume',
+        }),
+      });
+    });
+
+    test('handles tool_use with empty input', async () => {
+      mockQuery.mockImplementation(async function* () {
+        yield {
+          type: 'assistant',
+          message: {
+            content: [{ type: 'tool_use', name: 'SomeTool', input: undefined }],
+          },
+        };
+      });
+
+      const chunks = [];
+      for await (const chunk of client.sendQuery('test', '/workspace')) {
+        chunks.push(chunk);
+      }
+
+      expect(chunks).toHaveLength(1);
+      expect(chunks[0]).toEqual({
+        type: 'tool',
+        toolName: 'SomeTool',
+        toolInput: {},
+      });
+    });
+
+    test('ignores other message types', async () => {
+      mockQuery.mockImplementation(async function* () {
+        yield { type: 'system', content: 'system message' };
+        yield { type: 'thinking', content: 'thinking...' };
+        yield { type: 'tool_result', content: 'result' };
+        yield {
+          type: 'assistant',
+          message: {
+            content: [{ type: 'text', text: 'Real response' }],
+          },
+        };
+      });
+
+      const chunks = [];
+      for await (const chunk of client.sendQuery('test', '/workspace')) {
+        chunks.push(chunk);
+      }
+
+      // Only the assistant message should be yielded
+      expect(chunks).toHaveLength(1);
+      expect(chunks[0]).toEqual({ type: 'assistant', content: 'Real response' });
+    });
+
+    test('enriches and logs error on SDK failure', async () => {
+      const error = new Error('API connection failed');
+      mockQuery.mockImplementation(async function* () {
+        throw error;
+      });
+
+      const consumeGenerator = async () => {
+        for await (const _ of client.sendQuery('test', '/workspace')) {
+          // consume
+        }
+      };
+
+      // Error is enriched with classification prefix
+      await expect(consumeGenerator()).rejects.toThrow(
+        /Claude Code unknown: API connection failed/
+      );
+
+      expect(mockLogger.error).toHaveBeenCalledWith(
+        expect.objectContaining({ err: error, errorClass: 'unknown' }),
+        'query_error'
+      );
+    });
+
+    test('strips NODE_OPTIONS from subprocess env', async () => {
+      const original = process.env.NODE_OPTIONS;
+      process.env.NODE_OPTIONS = '--inspect';
+
+      mockQuery.mockImplementation(async function* () {
+        // Empty generator
+      });
+
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+      for await (const _ of client.sendQuery('test', '/workspace')) {
+        // consume
+      }
+
+      const callArgs = mockQuery.mock.calls[0][0] as { options: { env: NodeJS.ProcessEnv } };
+      expect(callArgs.options.env.NODE_OPTIONS).toBeUndefined();
+
+      // Cleanup
+      if (original !== undefined) {
+        process.env.NODE_OPTIONS = original;
+      } else {
+        delete process.env.NODE_OPTIONS;
+      }
+    });
+
+    test('strips VSCODE_INSPECTOR_OPTIONS from subprocess env', async () => {
+      const original = process.env.VSCODE_INSPECTOR_OPTIONS;
+      process.env.VSCODE_INSPECTOR_OPTIONS = 'some-value';
+
+      mockQuery.mockImplementation(async function* () {
+        // Empty generator
+      });
+
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+      for await (const _ of client.sendQuery('test', '/workspace')) {
+        // consume
+      }
+
+      const callArgs = mockQuery.mock.calls[0][0] as { options: { env: NodeJS.ProcessEnv } };
+      expect(callArgs.options.env.VSCODE_INSPECTOR_OPTIONS).toBeUndefined();
+
+      // Cleanup
+      if (original !== undefined) {
+        process.env.VSCODE_INSPECTOR_OPTIONS = original;
+      } else {
+        delete process.env.VSCODE_INSPECTOR_OPTIONS;
+      }
+    });
+
+    test('classifies exit code errors as crash and retries up to 3 times', async () => {
+      const error = new Error('process exited with code 1');
+      mockQuery.mockImplementation(async function* () {
+        throw error;
+      });
+
+      const consumeGenerator = async (): Promise<void> => {
+        for await (const _ of client.sendQuery('test', '/workspace')) {
+          // consume
+        }
+      };
+
+      // Crash errors get retried then enriched
+      await expect(consumeGenerator()).rejects.toThrow(/Claude Code crash/);
+      // Should have been called 4 times (initial + 3 retries)
+      expect(mockQuery).toHaveBeenCalledTimes(4);
+    }, 30_000);
+
+    test('recovers from transient crash on retry', async () => {
+      let callCount = 0;
+      mockQuery.mockImplementation(async function* () {
+        callCount++;
+        if (callCount <= 2) {
+          throw new Error('process exited with code 1');
+        }
+        yield {
+          type: 'assistant',
+          message: { content: [{ type: 'text', text: 'Recovered!' }] },
+        };
+      });
+
+      const chunks = [];
+      for await (const chunk of client.sendQuery('test', '/workspace')) {
+        chunks.push(chunk);
+      }
+
+      // Should succeed on the 3rd attempt
+      expect(callCount).toBe(3);
+      expect(chunks).toHaveLength(1);
+      expect(chunks[0]).toEqual({ type: 'assistant', content: 'Recovered!' });
+    }, 30_000);
+
+    test('classifies auth errors as fatal (no retry)', async () => {
+      const error = new Error('unauthorized');
+      mockQuery.mockImplementation(async function* () {
+        throw error;
+      });
+
+      const consumeGenerator = async () => {
+        for await (const _ of client.sendQuery('test', '/workspace')) {
+          // consume
+        }
+      };
+
+      await expect(consumeGenerator()).rejects.toThrow(/Claude Code auth error/);
+      // Should NOT retry - verify single call
+      expect(mockQuery).toHaveBeenCalledTimes(1);
+    });
+
+    test('does not retry unknown errors', async () => {
+      const error = new Error('something unexpected');
+      mockQuery.mockImplementation(async function* () {
+        throw error;
+      });
+
+      const consumeGenerator = async () => {
+        for await (const _ of client.sendQuery('test', '/workspace')) {
+          // consume
+        }
+      };
+
+      await expect(consumeGenerator()).rejects.toThrow(/Claude Code unknown/);
+      // Unknown errors are not retried
+      expect(mockQuery).toHaveBeenCalledTimes(1);
+    });
+
+    test('captures all stderr output for diagnostics', async () => {
+      // When the subprocess crashes, the enriched error should include all stderr,
+      // not just lines matching error keywords
+      mockQuery.mockImplementation(async function* (args: {
+        options: { stderr?: (data: string) => void };
+      }) {
+        // Simulate non-error stderr output followed by crash
+        if (args.options.stderr) {
+          args.options.stderr('Spawning Claude Code process: node cli.js');
+          args.options.stderr('AJV validation: schema loaded');
+          args.options.stderr('startup diagnostic: ready');
+        }
+        throw new Error('process exited with code 1');
+      });
+
+      const consumeGenerator = async (): Promise<void> => {
+        for await (const _ of client.sendQuery('test', '/workspace')) {
+          // consume
+        }
+      };
+
+      // Use rejects so assertions always execute — prevents vacuous pass when mock doesn't throw
+      const err = await consumeGenerator().catch((e: unknown) => e as Error);
+      expect(err).toBeInstanceOf(Error);
+      // The error should contain stderr context from ALL captured lines
+      expect(err.message).toContain('stderr:');
+      expect(err.message).toContain('AJV validation');
+      expect(err.message).toContain('startup diagnostic');
+    }, 30_000);
+
+    test('ignores empty text blocks', async () => {
+      mockQuery.mockImplementation(async function* () {
+        yield {
+          type: 'assistant',
+          message: {
+            content: [
+              { type: 'text', text: '' },
+              { type: 'text', text: 'Real content' },
+            ],
+          },
+        };
+      });
+
+      const chunks = [];
+      for await (const chunk of client.sendQuery('test', '/workspace')) {
+        chunks.push(chunk);
+      }
+
+      // Empty text should be filtered out
+      expect(chunks).toHaveLength(1);
+      expect(chunks[0]).toEqual({ type: 'assistant', content: 'Real content' });
+    });
+  });
+});

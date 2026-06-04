@@ -1,0 +1,2501 @@
+/**
+ * Unit tests for command handler
+ *
+ * Note: We avoid using mock.module() for internal modules (utils/git, utils/path-validation)
+ * that have their own test files. Mocking internal modules causes test isolation issues
+ * since Bun's mock.module() persists globally across test files.
+ *
+ * Instead, we use spyOn for internal modules, which allows spying on specific functions
+ * without replacing the entire module in the global cache.
+ */
+import { describe, test, expect, mock, beforeEach, afterAll, spyOn, type Mock } from 'bun:test';
+import { createMockLogger } from '../test/mocks/logger';
+import { Conversation } from '../types';
+import { resolve, join } from 'path';
+import * as fsPromises from 'fs/promises';
+import * as gitUtils from '@archon/git';
+import * as pathValidation from '../utils/path-validation';
+import * as workflows from '@archon/workflows';
+
+// Create mock functions for database modules (safe to mock - no standalone tests)
+const mockUpdateConversation = mock(() => Promise.resolve());
+const mockGetCodebase = mock(() => Promise.resolve(null));
+const mockFindCodebaseByDefaultCwd = mock(() => Promise.resolve(null));
+const mockCreateCodebase = mock(() => Promise.resolve(null));
+const mockGetCodebaseCommands = mock(() => Promise.resolve({}));
+const mockUpdateCodebaseCommands = mock(() => Promise.resolve());
+const mockDeleteCodebase = mock(() => Promise.resolve());
+const mockGetActiveSession = mock(() => Promise.resolve(null));
+const mockDeactivateSession = mock(() => Promise.resolve());
+
+// Workflow database mocks
+const mockGetActiveWorkflowRun = mock(() => Promise.resolve(null));
+const mockCancelWorkflowRun = mock(() => Promise.resolve());
+
+// Spies for internal modules (use spyOn instead of mock.module to avoid global pollution)
+let spyIsPathWithinWorkspace: ReturnType<typeof spyOn>;
+let spyExecFileAsync: ReturnType<typeof spyOn>;
+let spyWorktreeExists: ReturnType<typeof spyOn>;
+let spyListWorktrees: ReturnType<typeof spyOn>;
+let spyRemoveWorktree: ReturnType<typeof spyOn>;
+let spyGetWorktreeBase: ReturnType<typeof spyOn>;
+let spyGetCanonicalRepoPath: ReturnType<typeof spyOn>;
+let spyIsWorktreePath: ReturnType<typeof spyOn>;
+let spyFindWorktreeByBranch: ReturnType<typeof spyOn>;
+let spyCreateWorktreeForIssue: ReturnType<typeof spyOn>;
+let spyMkdirAsync: ReturnType<typeof spyOn>;
+
+// Spies for fs/promises (avoid global mock.module pollution)
+let spyFsAccess: ReturnType<typeof spyOn>;
+let spyFsReaddir: ReturnType<typeof spyOn>;
+let spyFsRm: ReturnType<typeof spyOn>;
+
+// Spies for workflows module
+let spyDiscoverWorkflows: ReturnType<typeof spyOn>;
+
+// Mock database modules (safe - these don't have standalone tests that would be affected)
+mock.module('../db/conversations', () => ({
+  updateConversation: mockUpdateConversation,
+}));
+
+mock.module('../db/codebases', () => ({
+  getCodebase: mockGetCodebase,
+  findCodebaseByDefaultCwd: mockFindCodebaseByDefaultCwd,
+  createCodebase: mockCreateCodebase,
+  getCodebaseCommands: mockGetCodebaseCommands,
+  updateCodebaseCommands: mockUpdateCodebaseCommands,
+  deleteCodebase: mockDeleteCodebase,
+}));
+
+mock.module('../db/sessions', () => ({
+  getActiveSession: mockGetActiveSession,
+  deactivateSession: mockDeactivateSession,
+}));
+
+mock.module('../db/workflows', () => ({
+  getActiveWorkflowRun: mockGetActiveWorkflowRun,
+  cancelWorkflowRun: mockCancelWorkflowRun,
+}));
+
+// Mock isolation-environments database
+const mockIsolationEnvDbCreate = mock(() =>
+  Promise.resolve({
+    id: 'env-uuid-123',
+    codebase_id: 'codebase-123',
+    workflow_type: 'task',
+    workflow_id: 'task-feat-auth',
+    provider: 'worktree',
+    working_path: '/workspace/my-repo/worktrees/task-feat-auth',
+    branch_name: 'task-feat-auth',
+    status: 'active',
+    created_at: new Date(),
+    created_by_platform: 'test',
+  })
+);
+const mockIsolationEnvDbGet = mock(() => Promise.resolve(null));
+const mockIsolationEnvDbUpdate = mock(() => Promise.resolve());
+
+mock.module('../db/isolation-environments', () => ({
+  create: mockIsolationEnvDbCreate,
+  getById: mockIsolationEnvDbGet,
+  getByWorkingPath: mock(() => Promise.resolve(null)),
+  updateStatus: mockIsolationEnvDbUpdate,
+  markDestroyed: mock(() => Promise.resolve()),
+  getActiveByCodebase: mock(() => Promise.resolve([])),
+  getActiveEnvironments: mock(() => Promise.resolve([])),
+}));
+
+// Mock isolation provider
+const mockIsolationCreate = mock(() =>
+  Promise.resolve({
+    id: '/workspace/my-repo/worktrees/task-feat-auth',
+    provider: 'worktree',
+    workingPath: '/workspace/my-repo/worktrees/task-feat-auth',
+    branchName: 'task-feat-auth',
+    status: 'active',
+    createdAt: new Date(),
+    metadata: {},
+  })
+);
+const mockIsolationDestroy = mock(() => Promise.resolve());
+
+mock.module('../isolation', () => ({
+  getIsolationProvider: () => ({
+    providerType: 'worktree',
+    create: mockIsolationCreate,
+    destroy: mockIsolationDestroy,
+    get: mock(() => Promise.resolve(null)),
+    list: mock(() => Promise.resolve([])),
+    adopt: mock(() => Promise.resolve(null)),
+    healthCheck: mock(() => Promise.resolve(true)),
+  }),
+}));
+mock.module('@archon/isolation', () => ({
+  getIsolationProvider: () => ({
+    providerType: 'worktree',
+    create: mockIsolationCreate,
+    destroy: mockIsolationDestroy,
+    get: mock(() => Promise.resolve(null)),
+    list: mock(() => Promise.resolve([])),
+    adopt: mock(() => Promise.resolve(null)),
+    healthCheck: mock(() => Promise.resolve(true)),
+  }),
+}));
+
+// Note: We removed mock.module('child_process') because:
+// 1. We already spy on gitUtils.execFileAsync which covers git operations
+// 2. mock.module('child_process') pollutes other test files that use child_process
+//
+// We also use spyOn for fs/promises and internal modules to avoid polluting
+// other test files (like git.test.ts)
+
+// Mock logger to suppress noisy output during tests
+const mockLogger = createMockLogger();
+mock.module('@archon/paths', () => ({
+  createLogger: mock(() => mockLogger),
+  getArchonWorkspacesPath: mock(() => '/home/test/.archon/workspaces'),
+  getCommandFolderSearchPaths: mock(() => ['.archon/commands']),
+  expandTilde: mock((p: string) => p.replace(/^~/, '/home/test')),
+  ensureProjectStructure: mock(() => Promise.resolve()),
+  getProjectSourcePath: mock(
+    (owner: string, repo: string) => `/home/test/.archon/workspaces/${owner}/${repo}/source`
+  ),
+  createProjectSourceSymlink: mock(() => Promise.resolve()),
+  parseOwnerRepo: mock((name: string) => {
+    const parts = name.split('/');
+    return parts.length === 2 ? { owner: parts[0], repo: parts[1] } : null;
+  }),
+}));
+
+import { parseCommand, handleCommand } from './command-handler';
+
+// Helper to clear all mocks
+function clearAllMocks(): void {
+  mockUpdateConversation.mockClear();
+  mockGetCodebase.mockClear();
+  mockFindCodebaseByDefaultCwd.mockClear();
+  mockCreateCodebase.mockClear();
+  mockGetCodebaseCommands.mockClear();
+  mockUpdateCodebaseCommands.mockClear();
+  mockDeleteCodebase.mockClear();
+  mockGetActiveSession.mockClear();
+  mockDeactivateSession.mockClear();
+  // Workflow db mocks
+  mockGetActiveWorkflowRun.mockClear();
+  mockCancelWorkflowRun.mockClear();
+  // Isolation mocks
+  mockIsolationCreate.mockClear();
+  mockIsolationDestroy.mockClear();
+  // Isolation-environments db mocks
+  mockIsolationEnvDbCreate.mockClear();
+  mockIsolationEnvDbGet.mockClear();
+  mockIsolationEnvDbUpdate.mockClear();
+}
+
+// Setup spies for internal modules
+function setupSpies(): void {
+  // Path validation spy
+  spyIsPathWithinWorkspace = spyOn(pathValidation, 'isPathWithinWorkspace').mockReturnValue(true);
+
+  // Git utility spies
+  spyExecFileAsync = spyOn(gitUtils, 'execFileAsync').mockResolvedValue({ stdout: '', stderr: '' });
+  spyWorktreeExists = spyOn(gitUtils, 'worktreeExists').mockResolvedValue(false);
+  spyListWorktrees = spyOn(gitUtils, 'listWorktrees').mockResolvedValue([]);
+  spyRemoveWorktree = spyOn(gitUtils, 'removeWorktree').mockResolvedValue();
+  spyGetWorktreeBase = spyOn(gitUtils, 'getWorktreeBase').mockImplementation((repoPath: string) =>
+    join(repoPath, 'worktrees')
+  );
+  spyGetCanonicalRepoPath = spyOn(gitUtils, 'getCanonicalRepoPath').mockImplementation(
+    (path: string) => Promise.resolve(path)
+  );
+  spyIsWorktreePath = spyOn(gitUtils, 'isWorktreePath').mockResolvedValue(false);
+  spyFindWorktreeByBranch = spyOn(gitUtils, 'findWorktreeByBranch').mockResolvedValue(null);
+  spyCreateWorktreeForIssue = spyOn(gitUtils, 'createWorktreeForIssue').mockResolvedValue(
+    '/workspace/worktrees/issue-1'
+  );
+  spyMkdirAsync = spyOn(gitUtils, 'mkdirAsync').mockResolvedValue();
+
+  // fs/promises spies (avoid global mock.module pollution)
+  spyFsAccess = spyOn(fsPromises, 'access').mockImplementation(() =>
+    Promise.reject(new Error('ENOENT'))
+  );
+  spyFsReaddir = spyOn(fsPromises, 'readdir').mockImplementation(() => Promise.resolve([]));
+  spyFsRm = spyOn(fsPromises, 'rm').mockImplementation(() => Promise.resolve());
+
+  // Workflow spies
+  spyDiscoverWorkflows = spyOn(workflows, 'discoverWorkflowsWithConfig').mockResolvedValue({
+    workflows: [],
+    errors: [],
+  });
+}
+
+// Restore all spies
+function restoreSpies(): void {
+  spyIsPathWithinWorkspace?.mockRestore();
+  spyExecFileAsync?.mockRestore();
+  spyWorktreeExists?.mockRestore();
+  spyListWorktrees?.mockRestore();
+  spyRemoveWorktree?.mockRestore();
+  spyGetWorktreeBase?.mockRestore();
+  spyGetCanonicalRepoPath?.mockRestore();
+  spyIsWorktreePath?.mockRestore();
+  spyFindWorktreeByBranch?.mockRestore();
+  spyCreateWorktreeForIssue?.mockRestore();
+  spyMkdirAsync?.mockRestore();
+  spyFsAccess?.mockRestore();
+  spyFsReaddir?.mockRestore();
+  spyFsRm?.mockRestore();
+  spyDiscoverWorkflows?.mockRestore();
+}
+
+describe('CommandHandler', () => {
+  beforeEach(() => {
+    clearAllMocks();
+    restoreSpies();
+    setupSpies();
+    delete process.env.WORKSPACE_PATH;
+  });
+
+  // Clean up spies after all tests in this file to prevent contamination
+  afterAll(() => {
+    restoreSpies();
+  });
+
+  describe('parseCommand', () => {
+    test('should extract command and args from /clone command', () => {
+      const result = parseCommand('/clone https://github.com/user/repo');
+      expect(result.command).toBe('clone');
+      expect(result.args).toEqual(['https://github.com/user/repo']);
+    });
+
+    test('should handle commands without args', () => {
+      const result = parseCommand('/help');
+      expect(result.command).toBe('help');
+      expect(result.args).toEqual([]);
+    });
+
+    test('should handle /status command', () => {
+      const result = parseCommand('/status');
+      expect(result.command).toBe('status');
+      expect(result.args).toEqual([]);
+    });
+
+    test('should handle /setcwd with path containing spaces', () => {
+      const result = parseCommand('/setcwd /workspace/my repo');
+      expect(result.command).toBe('setcwd');
+      expect(result.args).toEqual(['/workspace/my', 'repo']);
+    });
+
+    test('should handle /reset command', () => {
+      const result = parseCommand('/reset');
+      expect(result.command).toBe('reset');
+      expect(result.args).toEqual([]);
+    });
+
+    test('should handle command with multiple spaces', () => {
+      const result = parseCommand('/clone   https://github.com/user/repo  ');
+      expect(result.command).toBe('clone');
+      expect(result.args).toEqual(['https://github.com/user/repo']);
+    });
+
+    test('should handle /getcwd command', () => {
+      const result = parseCommand('/getcwd');
+      expect(result.command).toBe('getcwd');
+      expect(result.args).toEqual([]);
+    });
+
+    test('should parse quoted arguments', () => {
+      const result = parseCommand('/command-invoke plan "Add dark mode"');
+      expect(result.command).toBe('command-invoke');
+      expect(result.args).toEqual(['plan', 'Add dark mode']);
+    });
+
+    test('should parse mixed quoted and unquoted args', () => {
+      const result = parseCommand('/command-set test .test.md "Task: $1"');
+      expect(result.command).toBe('command-set');
+      expect(result.args).toEqual(['test', '.test.md', 'Task: $1']);
+    });
+
+    test('should parse /command-set', () => {
+      const result = parseCommand('/command-set prime .claude/prime.md');
+      expect(result.command).toBe('command-set');
+      expect(result.args).toEqual(['prime', '.claude/prime.md']);
+    });
+
+    test('should parse /load-commands', () => {
+      const result = parseCommand('/load-commands .claude/commands');
+      expect(result.command).toBe('load-commands');
+      expect(result.args).toEqual(['.claude/commands']);
+    });
+
+    test('should handle single quotes', () => {
+      const result = parseCommand("/command-invoke plan 'Add dark mode'");
+      expect(result.command).toBe('command-invoke');
+      expect(result.args).toEqual(['plan', 'Add dark mode']);
+    });
+
+    test('should parse /repos', () => {
+      const result = parseCommand('/repos');
+      expect(result.command).toBe('repos');
+      expect(result.args).toEqual([]);
+    });
+
+    test('should parse /repo with number', () => {
+      const result = parseCommand('/repo 1');
+      expect(result.command).toBe('repo');
+      expect(result.args).toEqual(['1']);
+    });
+
+    test('should parse /repo with name', () => {
+      const result = parseCommand('/repo dylan');
+      expect(result.command).toBe('repo');
+      expect(result.args).toEqual(['dylan']);
+    });
+
+    test('should parse /repo with pull', () => {
+      const result = parseCommand('/repo 1 pull');
+      expect(result.command).toBe('repo');
+      expect(result.args).toEqual(['1', 'pull']);
+    });
+
+    test('should parse /repo-remove with number', () => {
+      const result = parseCommand('/repo-remove 1');
+      expect(result.command).toBe('repo-remove');
+      expect(result.args).toEqual(['1']);
+    });
+
+    test('should parse /repo-remove with name', () => {
+      const result = parseCommand('/repo-remove my-repo');
+      expect(result.command).toBe('repo-remove');
+      expect(result.args).toEqual(['my-repo']);
+    });
+
+    test('should preserve multi-word quoted string as single argument', () => {
+      const result = parseCommand('/command-invoke plan "here is the request"');
+      expect(result.command).toBe('command-invoke');
+      expect(result.args).toEqual(['plan', 'here is the request']);
+      expect(result.args[1]).toBe('here is the request');
+    });
+
+    test('should handle long quoted sentences', () => {
+      const result = parseCommand(
+        '/command-invoke execute "Implement the user authentication feature with JWT tokens"'
+      );
+      expect(result.command).toBe('command-invoke');
+      expect(result.args).toEqual([
+        'execute',
+        'Implement the user authentication feature with JWT tokens',
+      ]);
+    });
+
+    test('should handle multiple quoted arguments', () => {
+      const result = parseCommand('/command-invoke test "first arg" "second arg" "third arg"');
+      expect(result.command).toBe('command-invoke');
+      expect(result.args).toEqual(['test', 'first arg', 'second arg', 'third arg']);
+    });
+
+    test('should handle mixed quoted and unquoted with spaces', () => {
+      const result = parseCommand('/command-invoke plan "Add feature X" --flag value');
+      expect(result.command).toBe('command-invoke');
+      expect(result.args).toEqual(['plan', 'Add feature X', '--flag', 'value']);
+    });
+
+    test('should handle quoted arg with special characters', () => {
+      const result = parseCommand('/command-invoke plan "Fix bug #123: handle edge case"');
+      expect(result.command).toBe('command-invoke');
+      expect(result.args).toEqual(['plan', 'Fix bug #123: handle edge case']);
+    });
+
+    test('should handle empty quoted string', () => {
+      const result = parseCommand('/command-invoke plan ""');
+      expect(result.command).toBe('command-invoke');
+      expect(result.args).toEqual(['plan', '']);
+    });
+
+    test('should return empty command for non-slash-prefixed input (Windows Git Bash path expansion)', () => {
+      const result = parseCommand('C:/Program Files/Git/status');
+      expect(result.command).toBe('');
+      expect(result.args).toEqual([]);
+    });
+
+    test('should return empty command for plain word without slash', () => {
+      const result = parseCommand('status');
+      expect(result.command).toBe('');
+      expect(result.args).toEqual([]);
+    });
+  });
+
+  describe('handleCommand', () => {
+    const baseConversation: Conversation = {
+      id: 'conv-123',
+      platform_type: 'telegram',
+      platform_conversation_id: 'chat-456',
+      ai_assistant_type: 'claude',
+      codebase_id: null,
+      cwd: null,
+      isolation_env_id: null,
+      last_activity_at: null,
+      created_at: new Date(),
+      updated_at: new Date(),
+    };
+
+    describe('/help', () => {
+      test('should return help message', async () => {
+        const result = await handleCommand(baseConversation, '/help');
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Archon Orchestrator');
+        expect(result.message).toContain('/workflow list');
+        expect(result.message).toContain('/status');
+      });
+    });
+
+    describe('/getcwd', () => {
+      test('should return current working directory when set', async () => {
+        const conversation = { ...baseConversation, cwd: '/workspace/my-repo' };
+        const result = await handleCommand(conversation, '/getcwd');
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Repository:');
+      });
+
+      test('should return "No codebase configured" when codebase is not linked', async () => {
+        const result = await handleCommand(baseConversation, '/getcwd');
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('No codebase configured');
+      });
+    });
+
+    describe('/setcwd', () => {
+      test('should return error without path argument', async () => {
+        const result = await handleCommand(baseConversation, '/setcwd');
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('Usage');
+      });
+
+      test('should reject path traversal attempts', async () => {
+        spyIsPathWithinWorkspace.mockReturnValue(false);
+        const result = await handleCommand(baseConversation, '/setcwd ../etc/passwd');
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('Path must be within');
+      });
+
+      test('should update cwd for valid path', async () => {
+        spyIsPathWithinWorkspace.mockReturnValue(true);
+        mockUpdateConversation.mockResolvedValue(undefined);
+        mockGetActiveSession.mockResolvedValue(null);
+        // spyExecFileAsync is already set up in setupSpies() to handle git operations
+
+        const result = await handleCommand(baseConversation, '/setcwd /workspace/repo');
+        expect(result.success).toBe(true);
+        // Shows folder name only (not full path) for security
+        expect(result.message).toContain('repo');
+        expect(mockUpdateConversation).toHaveBeenCalled();
+      });
+
+      test('should deactivate session with cwd-changed reason', async () => {
+        spyIsPathWithinWorkspace.mockReturnValue(true);
+        mockUpdateConversation.mockResolvedValue(undefined);
+        mockGetActiveSession.mockResolvedValue({
+          id: 'session-123',
+          conversation_id: 'conv-123',
+          active: true,
+        });
+        mockDeactivateSession.mockResolvedValue(undefined);
+
+        const result = await handleCommand(baseConversation, '/setcwd /workspace/repo');
+        expect(result.success).toBe(true);
+        expect(mockDeactivateSession).toHaveBeenCalledWith('session-123', 'cwd-changed');
+      });
+    });
+
+    describe('/status', () => {
+      test('should show platform and assistant info', async () => {
+        const result = await handleCommand(baseConversation, '/status');
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('telegram');
+        expect(result.message).toContain('claude');
+      });
+
+      test('should show codebase info when set', async () => {
+        const conversation = { ...baseConversation, codebase_id: 'cb-123' };
+        mockGetCodebase.mockResolvedValue({
+          id: 'cb-123',
+          name: 'my-repo',
+          repository_url: 'https://github.com/user/my-repo',
+          default_cwd: '/workspace/my-repo',
+          ai_assistant_type: 'claude',
+          commands: {},
+          created_at: new Date(),
+          updated_at: new Date(),
+        });
+        mockGetActiveSession.mockResolvedValue(null);
+
+        const result = await handleCommand(conversation, '/status');
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('my-repo');
+      });
+
+      test('should show project-less status when no codebase attached', async () => {
+        const conversation = {
+          ...baseConversation,
+          codebase_id: null,
+        };
+
+        mockGetActiveSession.mockResolvedValue(null);
+
+        const result = await handleCommand(conversation, '/status');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Orchestrator Status');
+        expect(result.message).toContain('None — orchestrator will route as needed');
+      });
+
+      test('should show no codebase when cwd does not match any codebase', async () => {
+        const conversation = {
+          ...baseConversation,
+          cwd: '/workspace/unknown-repo',
+          codebase_id: null,
+        };
+
+        mockFindCodebaseByDefaultCwd.mockResolvedValue(null);
+        mockGetActiveSession.mockResolvedValue(null);
+
+        const result = await handleCommand(conversation, '/status');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('None — orchestrator will route as needed');
+      });
+
+      test('should display worktree from isolation_env_id when set', async () => {
+        const conversation = {
+          ...baseConversation,
+          codebase_id: 'cb-worktree',
+          isolation_env_id: 'env-123',
+        };
+
+        mockGetCodebase.mockResolvedValue({
+          id: 'cb-worktree',
+          name: 'owner/repo',
+          repository_url: 'https://github.com/owner/repo',
+          default_cwd: '/workspace/repo',
+          ai_assistant_type: 'claude',
+          commands: {},
+          created_at: new Date(),
+          updated_at: new Date(),
+        });
+        mockGetActiveSession.mockResolvedValue(null);
+        // Mock isolation environment lookup to return worktree branch
+        mockIsolationEnvDbGet.mockResolvedValue({
+          id: 'env-123',
+          codebase_id: 'cb-worktree',
+          workflow_type: 'issue',
+          workflow_id: 'issue-42',
+          provider: 'worktree',
+          working_path: '/workspace/repo/worktrees/issue-42',
+          branch_name: 'issue-42',
+          status: 'active',
+          created_at: new Date(),
+          created_by_platform: 'test',
+        });
+
+        const result = await handleCommand(conversation, '/status');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('owner/repo @ issue-42 (worktree)');
+      });
+
+      test('should warn and fallback when isolation_env_id record not found', async () => {
+        const conversation = {
+          ...baseConversation,
+          codebase_id: 'cb-orphaned',
+          isolation_env_id: 'env-orphaned', // Points to deleted record
+        };
+
+        mockGetCodebase.mockResolvedValue({
+          id: 'cb-orphaned',
+          name: 'owner/orphaned-repo',
+          repository_url: 'https://github.com/owner/orphaned-repo',
+          default_cwd: '/workspace/orphaned-repo',
+          ai_assistant_type: 'claude',
+          commands: {},
+          created_at: new Date(),
+          updated_at: new Date(),
+        });
+        mockGetActiveSession.mockResolvedValue(null);
+        // Mock isolation environment lookup returning null (orphaned reference)
+        mockIsolationEnvDbGet.mockResolvedValue(null);
+        // Mock git branch detection fallback
+        spyExecFileAsync.mockResolvedValue({ stdout: 'main\n', stderr: '' });
+
+        const result = await handleCommand(conversation, '/status');
+
+        expect(result.success).toBe(true);
+        // Should fallback to git branch detection (no worktree marker)
+        expect(result.message).toContain('owner/orphaned-repo @ main');
+        expect(result.message).not.toContain('(worktree)');
+      });
+    });
+
+    describe('/reset', () => {
+      test('should deactivate active session', async () => {
+        mockGetActiveSession.mockResolvedValue({
+          id: 'session-123',
+          conversation_id: 'conv-123',
+          codebase_id: 'cb-123',
+          ai_assistant_type: 'claude',
+          assistant_session_id: 'sdk-123',
+          active: true,
+          metadata: {},
+          started_at: new Date(),
+          ended_at: null,
+        });
+        mockDeactivateSession.mockResolvedValue(undefined);
+
+        const result = await handleCommand(baseConversation, '/reset');
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('cleared');
+        expect(mockDeactivateSession).toHaveBeenCalledWith('session-123', 'reset-requested');
+      });
+
+      test('should handle no active session gracefully', async () => {
+        mockGetActiveSession.mockResolvedValue(null);
+
+        const result = await handleCommand(baseConversation, '/reset');
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('No active session');
+      });
+    });
+
+    describe('/reset-context', () => {
+      test('should deactivate active session while keeping worktree', async () => {
+        mockGetActiveSession.mockResolvedValue({
+          id: 'session-456',
+          conversation_id: 'conv-123',
+          codebase_id: 'cb-123',
+          ai_assistant_type: 'claude',
+          assistant_session_id: 'sdk-456',
+          active: true,
+          metadata: {},
+          started_at: new Date(),
+          ended_at: null,
+        });
+        mockDeactivateSession.mockResolvedValue(undefined);
+
+        const result = await handleCommand(baseConversation, '/reset-context');
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('AI context reset');
+        expect(result.message).toContain('keeping your current working directory');
+        expect(mockDeactivateSession).toHaveBeenCalledWith('session-456', 'context-reset');
+      });
+
+      test('should handle no active session gracefully', async () => {
+        mockGetActiveSession.mockResolvedValue(null);
+
+        const result = await handleCommand(baseConversation, '/reset-context');
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('No active session');
+      });
+    });
+
+    describe('/command-set', () => {
+      test('should return error without codebase', async () => {
+        const result = await handleCommand(baseConversation, '/command-set plan plan.md');
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('No codebase');
+      });
+
+      test('should return error without enough args', async () => {
+        const conversation = { ...baseConversation, codebase_id: 'cb-123' };
+        const result = await handleCommand(conversation, '/command-set plan');
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('Usage');
+      });
+
+      test('should reject path traversal in command path', async () => {
+        const conversation = {
+          ...baseConversation,
+          codebase_id: 'cb-123',
+          cwd: '/workspace/repo',
+        };
+        spyIsPathWithinWorkspace.mockReturnValue(false);
+
+        const result = await handleCommand(conversation, '/command-set evil ../../../etc/passwd');
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('Path must be within');
+      });
+    });
+
+    describe('/load-commands', () => {
+      test('should return error without codebase', async () => {
+        const result = await handleCommand(baseConversation, '/load-commands .claude/commands');
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('No codebase');
+      });
+
+      test('should return error without folder argument', async () => {
+        const conversation = { ...baseConversation, codebase_id: 'cb-123' };
+        const result = await handleCommand(conversation, '/load-commands');
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('Usage');
+      });
+
+      test('should reject path traversal', async () => {
+        const conversation = {
+          ...baseConversation,
+          codebase_id: 'cb-123',
+          cwd: '/workspace/repo',
+        };
+        spyIsPathWithinWorkspace.mockReturnValue(false);
+
+        const result = await handleCommand(conversation, '/load-commands ../../../etc');
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('Path must be within');
+      });
+    });
+
+    describe('/commands', () => {
+      test('should return error without codebase', async () => {
+        const result = await handleCommand(baseConversation, '/commands');
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('No codebase');
+      });
+
+      test('should list registered commands', async () => {
+        const conversation = { ...baseConversation, codebase_id: 'cb-123' };
+        mockGetCodebaseCommands.mockResolvedValue({
+          plan: { path: '.claude/commands/plan.md', description: 'Plan command' },
+          execute: { path: '.claude/commands/execute.md', description: 'Execute command' },
+        });
+
+        const result = await handleCommand(conversation, '/commands');
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('plan');
+        expect(result.message).toContain('execute');
+      });
+
+      test('should show message when no commands registered', async () => {
+        const conversation = { ...baseConversation, codebase_id: 'cb-123' };
+        mockGetCodebaseCommands.mockResolvedValue({});
+
+        const result = await handleCommand(conversation, '/commands');
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('No commands registered');
+      });
+
+      test('should handle commands as JSON string from SQLite', async () => {
+        const conversation = { ...baseConversation, codebase_id: 'cb-123' };
+        mockGetCodebaseCommands.mockResolvedValue({
+          plan: { path: '.claude/commands/plan.md', description: 'Plan command' },
+        });
+
+        const result = await handleCommand(conversation, '/commands');
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('plan');
+        expect(result.message).not.toContain('undefined');
+      });
+    });
+
+    describe('unknown command', () => {
+      test('should return error for unknown command', async () => {
+        const result = await handleCommand(baseConversation, '/unknown');
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('Unknown command');
+        expect(result.message).toContain('/help');
+      });
+    });
+
+    describe('/repo-remove', () => {
+      test('should return error without argument', async () => {
+        const result = await handleCommand(baseConversation, '/repo-remove');
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('Usage');
+      });
+    });
+
+    describe('/worktree', () => {
+      const conversationWithCodebase: Conversation = {
+        ...baseConversation,
+        codebase_id: 'codebase-123',
+        cwd: '/workspace/my-repo',
+      };
+
+      beforeEach(() => {
+        mockGetCodebase.mockResolvedValue({
+          id: 'codebase-123',
+          name: 'my-repo',
+          repository_url: 'https://github.com/user/my-repo',
+          default_cwd: '/workspace/my-repo',
+          ai_assistant_type: 'claude',
+          commands: {},
+          created_at: new Date(),
+          updated_at: new Date(),
+        });
+      });
+
+      describe('create', () => {
+        test('should require codebase', async () => {
+          const result = await handleCommand(baseConversation, '/worktree create feat-x');
+          expect(result.success).toBe(false);
+          expect(result.message).toContain('No codebase');
+        });
+
+        test('should require branch name', async () => {
+          const result = await handleCommand(conversationWithCodebase, '/worktree create');
+          expect(result.success).toBe(false);
+          expect(result.message).toContain('Usage');
+        });
+
+        test('should validate branch name format', async () => {
+          const result = await handleCommand(
+            conversationWithCodebase,
+            '/worktree create "bad name"'
+          );
+          expect(result.success).toBe(false);
+          expect(result.message).toContain('letters, numbers');
+        });
+
+        test('should create worktree with valid name', async () => {
+          spyExecFileAsync.mockResolvedValue({ stdout: '', stderr: '' });
+          mockGetActiveSession.mockResolvedValue(null);
+
+          const result = await handleCommand(
+            conversationWithCodebase,
+            '/worktree create feat-auth'
+          );
+
+          expect(result.success).toBe(true);
+          expect(result.message).toContain('Worktree created');
+          expect(result.message).toContain('task-feat-auth');
+          expect(result.message).toMatch(/worktrees[\\\/]task-feat-auth/);
+          expect(mockUpdateConversation).toHaveBeenCalled();
+          expect(mockIsolationCreate).toHaveBeenCalled();
+        });
+
+        test('should reject if already using a worktree', async () => {
+          const convWithWorktree: Conversation = {
+            ...conversationWithCodebase,
+            isolation_env_id: '/workspace/my-repo/worktrees/existing-branch',
+          };
+
+          const result = await handleCommand(convWithWorktree, '/worktree create new-branch');
+
+          expect(result.success).toBe(false);
+          expect(result.message).toContain('Already using worktree');
+          expect(result.message).toMatch(/worktrees[\\\/]existing-branch/);
+          expect(result.message).toContain('/worktree remove first');
+        });
+      });
+
+      describe('list', () => {
+        test('should list worktrees', async () => {
+          spyExecFileAsync.mockResolvedValue({
+            stdout:
+              '/workspace/my-repo  abc1234 [main]\n/workspace/my-repo/worktrees/feat-x  def5678 [feat-x]\n',
+            stderr: '',
+          });
+          spyListWorktrees.mockResolvedValue([
+            { path: '/workspace/my-repo', branch: 'main' },
+            { path: '/workspace/my-repo/worktrees/feat-x', branch: 'feat-x' },
+          ]);
+
+          const result = await handleCommand(conversationWithCodebase, '/worktree list');
+
+          expect(result.success).toBe(true);
+          expect(result.message).toContain('Worktrees:');
+          expect(result.message).toContain('main');
+          expect(result.message).toContain('abc1234 [main]');
+          expect(result.message).toMatch(/worktrees[\\\/]feat-x/);
+        });
+      });
+
+      describe('remove', () => {
+        test('should require active worktree', async () => {
+          const result = await handleCommand(conversationWithCodebase, '/worktree remove');
+          expect(result.success).toBe(false);
+          expect(result.message).toContain('not using a worktree');
+        });
+
+        test('should remove worktree and switch to main', async () => {
+          const convWithWorktree: Conversation = {
+            ...conversationWithCodebase,
+            isolation_env_id: 'env-uuid-feat-x', // Use UUID-like ID
+          };
+
+          // Mock the isolation environment lookup to return the environment
+          mockIsolationEnvDbGet.mockResolvedValue({
+            id: 'env-uuid-feat-x',
+            codebase_id: 'codebase-123',
+            workflow_type: 'task',
+            workflow_id: 'task-feat-x',
+            provider: 'worktree',
+            working_path: '/workspace/my-repo/worktrees/feat-x',
+            branch_name: 'feat-x',
+            status: 'active',
+            created_at: new Date(),
+            created_by_platform: 'test',
+          });
+
+          spyExecFileAsync.mockResolvedValue({ stdout: '', stderr: '' });
+          mockGetActiveSession.mockResolvedValue(null);
+
+          const result = await handleCommand(convWithWorktree, '/worktree remove');
+
+          expect(result.success).toBe(true);
+          expect(result.message).toContain('removed');
+          expect(result.message).toMatch(/worktrees[\\\/]feat-x/);
+          expect(mockUpdateConversation).toHaveBeenCalled();
+        });
+
+        test('should deactivate session with worktree-removed reason', async () => {
+          const convWithWorktree: Conversation = {
+            ...conversationWithCodebase,
+            isolation_env_id: 'env-uuid-feat-x',
+          };
+
+          mockIsolationEnvDbGet.mockResolvedValue({
+            id: 'env-uuid-feat-x',
+            codebase_id: 'codebase-123',
+            workflow_type: 'task',
+            workflow_id: 'task-feat-x',
+            provider: 'worktree',
+            working_path: '/workspace/my-repo/worktrees/feat-x',
+            branch_name: 'feat-x',
+            status: 'active',
+            created_at: new Date(),
+            created_by_platform: 'test',
+          });
+
+          spyExecFileAsync.mockResolvedValue({ stdout: '', stderr: '' });
+          mockGetActiveSession.mockResolvedValue({
+            id: 'session-789',
+            conversation_id: 'conv-123',
+            active: true,
+          });
+          mockDeactivateSession.mockResolvedValue(undefined);
+
+          const result = await handleCommand(convWithWorktree, '/worktree remove');
+
+          expect(result.success).toBe(true);
+          expect(mockDeactivateSession).toHaveBeenCalledWith('session-789', 'worktree-removed');
+        });
+      });
+
+      describe('default', () => {
+        test('should show usage for unknown subcommand', async () => {
+          const result = await handleCommand(conversationWithCodebase, '/worktree foo');
+          expect(result.success).toBe(false);
+          expect(result.message).toContain('Usage');
+        });
+      });
+    });
+
+    describe('/clone', () => {
+      beforeEach(() => {
+        clearAllMocks();
+        restoreSpies();
+        setupSpies();
+
+        // Setup default spies for git operations
+        spyExecFileAsync.mockResolvedValue({ stdout: '', stderr: '' });
+
+        // Default: no command folders exist - use mockImplementation for consistency
+        spyFsAccess.mockImplementation(() => Promise.reject(new Error('ENOENT')));
+        spyFsReaddir.mockImplementation(() => Promise.resolve([]));
+
+        spyIsPathWithinWorkspace.mockReturnValue(true);
+        mockCreateCodebase.mockResolvedValue({
+          id: 'cb-new',
+          name: 'test-repo',
+          repository_url: 'https://github.com/user/test-repo',
+          default_cwd: '/workspace/test-repo',
+          ai_assistant_type: 'claude',
+          commands: {},
+          created_at: new Date(),
+          updated_at: new Date(),
+        });
+        mockUpdateConversation.mockResolvedValue();
+        mockGetActiveSession.mockResolvedValue(null);
+        mockGetCodebaseCommands.mockResolvedValue({});
+        mockUpdateCodebaseCommands.mockResolvedValue();
+      });
+
+      test('should auto-load commands from .archon/commands/ when present', async () => {
+        // Reset and mock .archon/commands folder exists (platform-agnostic path check)
+        spyFsAccess.mockReset();
+        spyFsAccess.mockImplementation((path: unknown) => {
+          const pathStr = String(path);
+          if (pathStr.includes('.archon/commands') || pathStr.includes('.archon\\commands')) {
+            return Promise.resolve();
+          }
+          return Promise.reject(new Error('ENOENT'));
+        });
+
+        // Mock markdown files in .archon/commands
+        spyFsReaddir.mockImplementation(() =>
+          Promise.resolve([
+            { name: 'test-command.md', isFile: () => true, isDirectory: () => false },
+            { name: 'another-command.md', isFile: () => true, isDirectory: () => false },
+          ] as unknown as never[])
+        );
+
+        const result = await handleCommand(
+          baseConversation,
+          '/clone https://github.com/user/test-repo'
+        );
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Repository cloned successfully');
+        expect(result.message).toContain('✓ Loaded 2 repo commands');
+        const updateCall = mockUpdateCodebaseCommands.mock.calls[0] as [
+          string,
+          Record<string, { path: string; description: string }>,
+        ];
+        expect(updateCall[0]).toBe('cb-new');
+        const commands = updateCall[1];
+        expect(commands['test-command']).toBeDefined();
+        expect(commands['another-command']).toBeDefined();
+        // Check path ends with expected relative path (platform-agnostic)
+        expect(commands['test-command'].path).toMatch(
+          /\.archon[\\\/]commands[\\\/]test-command\.md$/
+        );
+        expect(commands['another-command'].path).toMatch(
+          /\.archon[\\\/]commands[\\\/]another-command\.md$/
+        );
+        expect(commands['test-command'].description).toBe('From .archon/commands');
+        expect(commands['another-command'].description).toBe('From .archon/commands');
+      });
+
+      test('should not show loaded message when no command folders exist', async () => {
+        // Both command folders don't exist (default mock state)
+        const result = await handleCommand(
+          baseConversation,
+          '/clone https://github.com/user/test-repo'
+        );
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Repository cloned successfully');
+        expect(result.message).not.toContain('✓ Loaded');
+        expect(mockUpdateCodebaseCommands).not.toHaveBeenCalled();
+      });
+
+      test('should not show loaded message when command folder is empty', async () => {
+        // Reset and mock command folder exists but has no markdown files
+        spyFsAccess.mockReset();
+        spyFsAccess.mockImplementation((path: unknown) => {
+          if (String(path).includes('.archon/commands')) {
+            return Promise.resolve();
+          }
+          return Promise.reject(new Error('ENOENT'));
+        });
+
+        spyFsReaddir.mockImplementation(() =>
+          Promise.resolve([
+            { name: '.gitkeep', isFile: () => true, isDirectory: () => false },
+          ] as unknown as never[])
+        );
+
+        const result = await handleCommand(
+          baseConversation,
+          '/clone https://github.com/user/test-repo'
+        );
+
+        expect(result.success).toBe(true);
+        expect(result.message).not.toContain('✓ Loaded');
+        expect(mockUpdateCodebaseCommands).not.toHaveBeenCalled();
+      });
+
+      test('should recursively find commands in subdirectories', async () => {
+        // Reset and test recursive directory traversal
+        spyFsAccess.mockReset();
+        spyFsAccess.mockImplementation((path: unknown) => {
+          const pathStr = String(path);
+          if (pathStr.includes('.archon/commands') || pathStr.includes('.archon\\commands')) {
+            return Promise.resolve();
+          }
+          return Promise.reject(new Error('ENOENT'));
+        });
+
+        // Mock a directory with a subdirectory using counter-based implementation
+        let readdirCallCount = 0;
+        spyFsReaddir.mockImplementation(() => {
+          readdirCallCount++;
+          if (readdirCallCount === 1) {
+            return Promise.resolve([
+              { name: 'cmd1.md', isFile: () => true, isDirectory: () => false },
+              { name: 'subfolder', isFile: () => false, isDirectory: () => true },
+            ] as unknown as never[]);
+          }
+          return Promise.resolve([
+            { name: 'cmd2.md', isFile: () => true, isDirectory: () => false },
+          ] as unknown as never[]);
+        });
+
+        const result = await handleCommand(
+          baseConversation,
+          '/clone https://github.com/user/test-repo'
+        );
+
+        expect(result.success).toBe(true);
+        // Should successfully load commands
+        expect(result.message).toMatch(/✓ Loaded \d+ repo command/);
+        // Verify readdir was called multiple times (once for root, once for subdirectory)
+        expect(spyFsReaddir).toHaveBeenCalledTimes(2);
+      });
+
+      test('should preserve existing commands when auto-loading', async () => {
+        // Mock existing commands in the codebase
+        mockGetCodebaseCommands.mockResolvedValue({
+          'existing-cmd': {
+            path: '.archon/existing.md',
+            description: 'Existing command',
+          },
+        });
+
+        // Reset and mock access
+        spyFsAccess.mockReset();
+        spyFsAccess.mockImplementation((path: unknown) => {
+          const pathStr = String(path);
+          if (pathStr.includes('.archon/commands') || pathStr.includes('.archon\\commands')) {
+            return Promise.resolve();
+          }
+          return Promise.reject(new Error('ENOENT'));
+        });
+
+        spyFsReaddir.mockImplementation(() =>
+          Promise.resolve([
+            { name: 'new-cmd.md', isFile: () => true, isDirectory: () => false },
+          ] as unknown as never[])
+        );
+
+        const result = await handleCommand(
+          baseConversation,
+          '/clone https://github.com/user/test-repo'
+        );
+
+        expect(result.success).toBe(true);
+
+        // Verify commands were updated
+        expect(mockUpdateCodebaseCommands).toHaveBeenCalled();
+        const updateCall = mockUpdateCodebaseCommands.mock.calls[0] as [
+          string,
+          Record<string, { path: string; description: string }>,
+        ];
+        const commands = updateCall[1];
+
+        // Should preserve existing command
+        expect(commands).toHaveProperty('existing-cmd');
+        expect(commands['existing-cmd'].path).toBe('.archon/existing.md');
+
+        // Should add new command (name depends on what readdir returned)
+        expect(Object.keys(commands).length).toBeGreaterThan(1);
+      });
+
+      test('should reset session when cloning', async () => {
+        const activeSession = {
+          id: 'session-123',
+          conversation_id: 'conv-123',
+          codebase_id: 'cb-old',
+          ai_assistant_type: 'claude',
+          assistant_session_id: 'asst-123',
+          active: true,
+          started_at: new Date(),
+          ended_at: null,
+          metadata: {},
+        };
+
+        mockGetActiveSession.mockResolvedValue(activeSession);
+        mockDeactivateSession.mockResolvedValue();
+
+        const result = await handleCommand(
+          baseConversation,
+          '/clone https://github.com/user/test-repo'
+        );
+
+        expect(result.success).toBe(true);
+        expect(mockDeactivateSession).toHaveBeenCalledWith('session-123', 'codebase-cloned');
+      });
+
+      test('should link conversation to codebase after clone (Issue #224)', async () => {
+        // This test verifies the fix for Issue #224:
+        // /clone should properly link the conversation to the codebase
+
+        const createdCodebase = {
+          id: 'cb-new-224',
+          name: 'user/test-repo',
+          repository_url: 'https://github.com/user/test-repo',
+          default_cwd: expect.stringMatching(/test-repo\/source$/),
+          ai_assistant_type: 'claude',
+          commands: {},
+          created_at: new Date(),
+          updated_at: new Date(),
+        };
+        mockCreateCodebase.mockResolvedValue(createdCodebase);
+
+        const result = await handleCommand(
+          baseConversation,
+          '/clone https://github.com/user/test-repo'
+        );
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Repository cloned successfully');
+
+        // CRITICAL: Verify updateConversation was called with correct codebase_id and cwd
+        expect(mockUpdateConversation).toHaveBeenCalledWith(baseConversation.id, {
+          codebase_id: 'cb-new-224',
+          cwd: expect.stringMatching(/test-repo\/source$/),
+        });
+      });
+    });
+
+    describe('clone command path isolation', () => {
+      test('should extract owner from GitHub URL', () => {
+        const url = 'https://github.com/alice/utils.git';
+        const urlParts = url.replace(/\.git$/, '').split('/');
+        const repoName = urlParts.pop();
+        const ownerName = urlParts.pop();
+
+        expect(ownerName).toBe('alice');
+        expect(repoName).toBe('utils');
+      });
+
+      test('should construct path with owner/repo', () => {
+        const workspacePath = '/workspace';
+        const ownerName = 'alice';
+        const repoName = 'utils';
+
+        const targetPath = `${workspacePath}/${ownerName}/${repoName}`;
+
+        expect(targetPath).toBe('/workspace/alice/utils');
+      });
+
+      test('should isolate repos with same name but different owners', () => {
+        const workspacePath = '/workspace';
+
+        // alice/utils
+        const aliceUrl = 'https://github.com/alice/utils.git';
+        const aliceParts = aliceUrl.replace(/\.git$/, '').split('/');
+        const aliceRepo = aliceParts.pop();
+        const aliceOwner = aliceParts.pop();
+        const alicePath = `${workspacePath}/${aliceOwner}/${aliceRepo}`;
+
+        // bob/utils
+        const bobUrl = 'https://github.com/bob/utils.git';
+        const bobParts = bobUrl.replace(/\.git$/, '').split('/');
+        const bobRepo = bobParts.pop();
+        const bobOwner = bobParts.pop();
+        const bobPath = `${workspacePath}/${bobOwner}/${bobRepo}`;
+
+        // Different owners, same repo name should result in different paths
+        expect(alicePath).toBe('/workspace/alice/utils');
+        expect(bobPath).toBe('/workspace/bob/utils');
+        expect(alicePath).not.toBe(bobPath);
+      });
+
+      test('should handle URL without .git suffix', () => {
+        const url = 'https://github.com/alice/utils';
+        const urlParts = url.replace(/\.git$/, '').split('/');
+        const repoName = urlParts.pop();
+        const ownerName = urlParts.pop();
+
+        expect(ownerName).toBe('alice');
+        expect(repoName).toBe('utils');
+      });
+
+      test('should handle SSH URL conversion', () => {
+        // SSH URLs are converted to HTTPS in the handler
+        // git@github.com:user/repo.git -> https://github.com/user/repo.git
+        const sshUrl = 'git@github.com:alice/utils.git';
+        const httpsUrl = sshUrl.replace('git@github.com:', 'https://github.com/');
+
+        const urlParts = httpsUrl.replace(/\.git$/, '').split('/');
+        const repoName = urlParts.pop();
+        const ownerName = urlParts.pop();
+
+        expect(ownerName).toBe('alice');
+        expect(repoName).toBe('utils');
+      });
+    });
+
+    describe('/repos and /repo nested structure (Issue #95)', () => {
+      test('/repos should list repositories in owner/repo format', async () => {
+        // Mock nested directory structure:
+        // workspaces/
+        //   octocat/
+        //     Hello-World/
+        //     Spoon-Knife/
+        //   github/
+        //     docs/
+        let readdirCallCount = 0;
+        spyFsReaddir.mockImplementation((path: string) => {
+          readdirCallCount++;
+          const pathStr = String(path);
+          if (pathStr.endsWith('/workspaces') || pathStr.endsWith('\\workspaces')) {
+            return Promise.resolve([
+              { name: 'github', isDirectory: () => true, isFile: () => false },
+              { name: 'octocat', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          if (pathStr.includes('octocat')) {
+            return Promise.resolve([
+              { name: 'Hello-World', isDirectory: () => true, isFile: () => false },
+              { name: 'Spoon-Knife', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          if (pathStr.includes('github')) {
+            return Promise.resolve([
+              { name: 'docs', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          return Promise.resolve([]);
+        });
+
+        const result = await handleCommand(baseConversation, '/repos');
+
+        expect(result.success).toBe(true);
+        // Should show owner/repo format
+        expect(result.message).toContain('github/docs');
+        expect(result.message).toContain('octocat/Hello-World');
+        expect(result.message).toContain('octocat/Spoon-Knife');
+        // Should NOT show just the owner name
+        expect(result.message).not.toMatch(/^\d+\. octocat$/m);
+        expect(result.message).not.toMatch(/^\d+\. github$/m);
+      });
+
+      test('/repos should mark correct repo as active using full path', async () => {
+        // Mock nested directory structure
+        spyFsReaddir.mockImplementation((path: string) => {
+          const pathStr = String(path);
+          if (pathStr.endsWith('/workspaces') || pathStr.endsWith('\\workspaces')) {
+            return Promise.resolve([
+              { name: 'octocat', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          if (pathStr.includes('octocat')) {
+            return Promise.resolve([
+              { name: 'Hello-World', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          return Promise.resolve([]);
+        });
+
+        // Mock a codebase that matches the nested path
+        mockGetCodebase.mockResolvedValue({
+          id: 'codebase-123',
+          name: 'octocat/Hello-World',
+          default_cwd: `${process.env.HOME ?? '/home/user'}/.archon/workspaces/octocat/Hello-World`,
+        } as never);
+
+        const conversationWithCodebase = {
+          ...baseConversation,
+          codebase_id: 'codebase-123',
+        };
+
+        const result = await handleCommand(conversationWithCodebase, '/repos');
+
+        expect(result.success).toBe(true);
+        // Should show the active marker with full path
+        expect(result.message).toContain('octocat/Hello-World');
+      });
+
+      test('/repo should match by repo name', async () => {
+        // Mock nested directory structure
+        spyFsReaddir.mockImplementation((path: string) => {
+          const pathStr = String(path);
+          if (pathStr.endsWith('/workspaces') || pathStr.endsWith('\\workspaces')) {
+            return Promise.resolve([
+              { name: 'octocat', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          if (pathStr.includes('octocat')) {
+            return Promise.resolve([
+              { name: 'Hello-World', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          return Promise.resolve([]);
+        });
+
+        // Mock codebase lookup returning an existing codebase
+        mockFindCodebaseByDefaultCwd.mockResolvedValue({
+          id: 'codebase-hw',
+          name: 'octocat/Hello-World',
+          default_cwd: `${process.env.HOME ?? '/home/user'}/.archon/workspaces/octocat/Hello-World`,
+        } as never);
+
+        // Use the repo name (not the full path)
+        const result = await handleCommand(baseConversation, '/repo Hello-World');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Switched to: octocat/Hello-World');
+      });
+
+      test('/repo should match by full owner/repo path', async () => {
+        // Mock nested directory structure
+        spyFsReaddir.mockImplementation((path: string) => {
+          const pathStr = String(path);
+          if (pathStr.endsWith('/workspaces') || pathStr.endsWith('\\workspaces')) {
+            return Promise.resolve([
+              { name: 'octocat', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          if (pathStr.includes('octocat')) {
+            return Promise.resolve([
+              { name: 'Hello-World', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          return Promise.resolve([]);
+        });
+
+        mockFindCodebaseByDefaultCwd.mockResolvedValue({
+          id: 'codebase-hw',
+          name: 'octocat/Hello-World',
+          default_cwd: `${process.env.HOME ?? '/home/user'}/.archon/workspaces/octocat/Hello-World`,
+        } as never);
+
+        // Use the full owner/repo path
+        const result = await handleCommand(baseConversation, '/repo octocat/Hello-World');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Switched to: octocat/Hello-World');
+      });
+
+      test('/repo should match by number', async () => {
+        // Mock nested directory structure with multiple repos
+        spyFsReaddir.mockImplementation((path: string) => {
+          const pathStr = String(path);
+          if (pathStr.endsWith('/workspaces') || pathStr.endsWith('\\workspaces')) {
+            return Promise.resolve([
+              { name: 'github', isDirectory: () => true, isFile: () => false },
+              { name: 'octocat', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          if (pathStr.includes('octocat')) {
+            return Promise.resolve([
+              { name: 'Hello-World', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          if (pathStr.includes('github')) {
+            return Promise.resolve([
+              { name: 'docs', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          return Promise.resolve([]);
+        });
+
+        mockFindCodebaseByDefaultCwd.mockResolvedValue({
+          id: 'codebase-docs',
+          name: 'github/docs',
+          default_cwd: `${process.env.HOME ?? '/home/user'}/.archon/workspaces/github/docs`,
+        } as never);
+
+        // github/docs should be #1 (alphabetically sorted)
+        const result = await handleCommand(baseConversation, '/repo 1');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Switched to: github/docs');
+      });
+
+      test('/repo should fail gracefully with empty workspace', async () => {
+        // Mock empty workspace
+        spyFsReaddir.mockImplementation(() => Promise.resolve([]));
+
+        const result = await handleCommand(baseConversation, '/repo some-repo');
+
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('No repositories found');
+      });
+
+      test('/repo should fail if repo name not found', async () => {
+        // Mock nested directory structure
+        spyFsReaddir.mockImplementation((path: string) => {
+          const pathStr = String(path);
+          if (pathStr.endsWith('/workspaces') || pathStr.endsWith('\\workspaces')) {
+            return Promise.resolve([
+              { name: 'octocat', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          if (pathStr.includes('octocat')) {
+            return Promise.resolve([
+              { name: 'Hello-World', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          return Promise.resolve([]);
+        });
+
+        const result = await handleCommand(baseConversation, '/repo NonExistent');
+
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('Repository not found: NonExistent');
+      });
+
+      test('/repo should match by prefix on full path', async () => {
+        // Mock nested directory structure
+        spyFsReaddir.mockImplementation((path: string) => {
+          const pathStr = String(path);
+          if (pathStr.endsWith('/workspaces') || pathStr.endsWith('\\workspaces')) {
+            return Promise.resolve([
+              { name: 'octocat', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          if (pathStr.includes('octocat')) {
+            return Promise.resolve([
+              { name: 'Hello-World', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          return Promise.resolve([]);
+        });
+
+        mockFindCodebaseByDefaultCwd.mockResolvedValue({
+          id: 'codebase-hw',
+          name: 'octocat/Hello-World',
+          default_cwd: `${process.env.HOME ?? '/home/user'}/.archon/workspaces/octocat/Hello-World`,
+        } as never);
+
+        // Use prefix of full path "oct" should match "octocat/Hello-World"
+        const result = await handleCommand(baseConversation, '/repo oct');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Switched to: octocat/Hello-World');
+      });
+
+      test('/repo should match by prefix on repo name', async () => {
+        // Mock nested directory structure
+        spyFsReaddir.mockImplementation((path: string) => {
+          const pathStr = String(path);
+          if (pathStr.endsWith('/workspaces') || pathStr.endsWith('\\workspaces')) {
+            return Promise.resolve([
+              { name: 'octocat', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          if (pathStr.includes('octocat')) {
+            return Promise.resolve([
+              { name: 'Hello-World', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          return Promise.resolve([]);
+        });
+
+        mockFindCodebaseByDefaultCwd.mockResolvedValue({
+          id: 'codebase-hw',
+          name: 'octocat/Hello-World',
+          default_cwd: `${process.env.HOME ?? '/home/user'}/.archon/workspaces/octocat/Hello-World`,
+        } as never);
+
+        // Use prefix of repo name "Hel" should match "Hello-World"
+        const result = await handleCommand(baseConversation, '/repo Hel');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Switched to: octocat/Hello-World');
+      });
+
+      test('/repo should select first alphabetically when same repo name exists in different owners', async () => {
+        // Mock nested directory structure with same repo name under different owners:
+        // workspaces/
+        //   alice/
+        //     utils/
+        //   bob/
+        //     utils/
+        spyFsReaddir.mockImplementation((path: string) => {
+          const pathStr = String(path);
+          if (pathStr.endsWith('/workspaces') || pathStr.endsWith('\\workspaces')) {
+            return Promise.resolve([
+              { name: 'alice', isDirectory: () => true, isFile: () => false },
+              { name: 'bob', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          if (pathStr.includes('alice')) {
+            return Promise.resolve([
+              { name: 'utils', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          if (pathStr.includes('bob')) {
+            return Promise.resolve([
+              { name: 'utils', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          return Promise.resolve([]);
+        });
+
+        mockFindCodebaseByDefaultCwd.mockResolvedValue({
+          id: 'codebase-alice-utils',
+          name: 'alice/utils',
+          default_cwd: `${process.env.HOME ?? '/home/user'}/.archon/workspaces/alice/utils`,
+        } as never);
+
+        // "utils" matches both, should select alice/utils (first alphabetically)
+        const result = await handleCommand(baseConversation, '/repo utils');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Switched to: alice/utils');
+      });
+
+      test('/repo should deactivate session with codebase-changed reason', async () => {
+        spyFsReaddir.mockImplementation((path: string) => {
+          const pathStr = String(path);
+          if (pathStr.endsWith('/workspaces') || pathStr.endsWith('\\workspaces')) {
+            return Promise.resolve([
+              { name: 'octocat', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          if (pathStr.includes('octocat')) {
+            return Promise.resolve([
+              { name: 'Hello-World', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          return Promise.resolve([]);
+        });
+
+        mockFindCodebaseByDefaultCwd.mockResolvedValue({
+          id: 'codebase-hw',
+          name: 'octocat/Hello-World',
+          default_cwd: `${process.env.HOME ?? '/home/user'}/.archon/workspaces/octocat/Hello-World`,
+        } as never);
+
+        mockGetActiveSession.mockResolvedValue({
+          id: 'session-repo',
+          conversation_id: 'conv-123',
+          active: true,
+        });
+        mockDeactivateSession.mockResolvedValue(undefined);
+
+        const result = await handleCommand(baseConversation, '/repo Hello-World');
+
+        expect(result.success).toBe(true);
+        expect(mockDeactivateSession).toHaveBeenCalledWith('session-repo', 'codebase-changed');
+      });
+    });
+
+    describe('/repo-remove with nested structure (Issue #95)', () => {
+      test('/repo-remove should match by repo name', async () => {
+        // Mock nested directory structure
+        spyFsReaddir.mockImplementation((path: string) => {
+          const pathStr = String(path);
+          if (pathStr.endsWith('/workspaces') || pathStr.endsWith('\\workspaces')) {
+            return Promise.resolve([
+              { name: 'octocat', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          if (pathStr.includes('octocat')) {
+            return Promise.resolve([
+              { name: 'Hello-World', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          return Promise.resolve([]);
+        });
+
+        // Mock rm to succeed
+        spyFsRm.mockResolvedValue(undefined);
+
+        // Mock codebase lookup
+        mockFindCodebaseByDefaultCwd.mockResolvedValue({
+          id: 'codebase-hw',
+          name: 'octocat/Hello-World',
+          default_cwd: `${process.env.HOME ?? '/home/user'}/.archon/workspaces/octocat/Hello-World`,
+        } as never);
+
+        // Use the repo name (not the full path)
+        const result = await handleCommand(baseConversation, '/repo-remove Hello-World');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Removed: octocat/Hello-World');
+      });
+
+      test('/repo-remove should match by full owner/repo path', async () => {
+        // Mock nested directory structure
+        spyFsReaddir.mockImplementation((path: string) => {
+          const pathStr = String(path);
+          if (pathStr.endsWith('/workspaces') || pathStr.endsWith('\\workspaces')) {
+            return Promise.resolve([
+              { name: 'octocat', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          if (pathStr.includes('octocat')) {
+            return Promise.resolve([
+              { name: 'Hello-World', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          return Promise.resolve([]);
+        });
+
+        // Mock rm to succeed
+        spyFsRm.mockResolvedValue(undefined);
+
+        mockFindCodebaseByDefaultCwd.mockResolvedValue({
+          id: 'codebase-hw',
+          name: 'octocat/Hello-World',
+          default_cwd: `${process.env.HOME ?? '/home/user'}/.archon/workspaces/octocat/Hello-World`,
+        } as never);
+
+        // Use the full owner/repo path
+        const result = await handleCommand(baseConversation, '/repo-remove octocat/Hello-World');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Removed: octocat/Hello-World');
+      });
+
+      test('/repo-remove should match by number', async () => {
+        // Mock nested directory structure with multiple repos
+        spyFsReaddir.mockImplementation((path: string) => {
+          const pathStr = String(path);
+          if (pathStr.endsWith('/workspaces') || pathStr.endsWith('\\workspaces')) {
+            return Promise.resolve([
+              { name: 'github', isDirectory: () => true, isFile: () => false },
+              { name: 'octocat', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          if (pathStr.includes('octocat')) {
+            return Promise.resolve([
+              { name: 'Hello-World', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          if (pathStr.includes('github')) {
+            return Promise.resolve([
+              { name: 'docs', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          return Promise.resolve([]);
+        });
+
+        // Mock rm to succeed
+        spyFsRm.mockResolvedValue(undefined);
+
+        mockFindCodebaseByDefaultCwd.mockResolvedValue({
+          id: 'codebase-docs',
+          name: 'github/docs',
+          default_cwd: `${process.env.HOME ?? '/home/user'}/.archon/workspaces/github/docs`,
+        } as never);
+
+        // github/docs should be #1 (alphabetically sorted)
+        const result = await handleCommand(baseConversation, '/repo-remove 1');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Removed: github/docs');
+      });
+
+      test('/repo-remove should fail if repo name not found', async () => {
+        // Mock nested directory structure
+        spyFsReaddir.mockImplementation((path: string) => {
+          const pathStr = String(path);
+          if (pathStr.endsWith('/workspaces') || pathStr.endsWith('\\workspaces')) {
+            return Promise.resolve([
+              { name: 'octocat', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          if (pathStr.includes('octocat')) {
+            return Promise.resolve([
+              { name: 'Hello-World', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          return Promise.resolve([]);
+        });
+
+        const result = await handleCommand(baseConversation, '/repo-remove NonExistent');
+
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('Repository not found: NonExistent');
+      });
+
+      test('/repo-remove should deactivate session with repo-removed reason', async () => {
+        spyFsReaddir.mockImplementation((path: string) => {
+          const pathStr = String(path);
+          if (pathStr.endsWith('/workspaces') || pathStr.endsWith('\\workspaces')) {
+            return Promise.resolve([
+              { name: 'octocat', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          if (pathStr.includes('octocat')) {
+            return Promise.resolve([
+              { name: 'Hello-World', isDirectory: () => true, isFile: () => false },
+            ] as unknown as never[]);
+          }
+          return Promise.resolve([]);
+        });
+
+        spyFsRm.mockResolvedValue(undefined);
+
+        mockFindCodebaseByDefaultCwd.mockResolvedValue({
+          id: 'codebase-hw',
+          name: 'octocat/Hello-World',
+          default_cwd: `${process.env.HOME ?? '/home/user'}/.archon/workspaces/octocat/Hello-World`,
+        } as never);
+
+        mockGetActiveSession.mockResolvedValue({
+          id: 'session-remove',
+          conversation_id: 'conv-123',
+          active: true,
+        });
+        mockDeactivateSession.mockResolvedValue(undefined);
+
+        // Conversation must have matching codebase_id for session deactivation path
+        const convWithCodebase = { ...baseConversation, codebase_id: 'codebase-hw' };
+        const result = await handleCommand(convWithCodebase, '/repo-remove Hello-World');
+
+        expect(result.success).toBe(true);
+        expect(mockDeactivateSession).toHaveBeenCalledWith('session-remove', 'repo-removed');
+      });
+    });
+
+    describe('/workflow list', () => {
+      const conversationWithCodebase: Conversation = {
+        ...baseConversation,
+        codebase_id: 'codebase-123',
+      };
+
+      beforeEach(() => {
+        mockGetCodebase.mockResolvedValue({
+          id: 'codebase-123',
+          repository_url: 'https://github.com/test/repo',
+          default_cwd: '/workspace/test-repo',
+          commands: {},
+          created_at: new Date(),
+          updated_at: new Date(),
+        });
+      });
+
+      test('should show load errors alongside workflows', async () => {
+        spyDiscoverWorkflows.mockResolvedValueOnce({
+          workflows: [
+            { name: 'assist', description: 'General assistant', steps: [{ command: 'assist' }] },
+          ],
+          errors: [
+            {
+              filename: 'broken.yaml',
+              error: 'YAML parse error: unexpected token',
+              errorType: 'parse_error' as const,
+            },
+          ],
+        });
+
+        const result = await handleCommand(conversationWithCodebase, '/workflow list');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('assist');
+        expect(result.message).toContain('1 workflow(s) failed to load');
+        expect(result.message).toContain('broken.yaml');
+        expect(result.message).toContain('YAML parse error');
+      });
+
+      test('should show only errors when no workflows loaded', async () => {
+        spyDiscoverWorkflows.mockResolvedValueOnce({
+          workflows: [],
+          errors: [
+            {
+              filename: 'bad.yaml',
+              error: "Missing required field 'name'",
+              errorType: 'validation_error' as const,
+            },
+          ],
+        });
+
+        const result = await handleCommand(conversationWithCodebase, '/workflow list');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('1 workflow(s) failed to load');
+        expect(result.message).toContain('bad.yaml');
+      });
+
+      test('should truncate errors at 10 and show count', async () => {
+        const errors = Array.from({ length: 15 }, (_, i) => ({
+          filename: `broken-${String(i)}.yaml`,
+          error: `Error in file ${String(i)}`,
+          errorType: 'parse_error' as const,
+        }));
+
+        spyDiscoverWorkflows.mockResolvedValueOnce({
+          workflows: [],
+          errors,
+        });
+
+        const result = await handleCommand(conversationWithCodebase, '/workflow list');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('15 workflow(s) failed to load');
+        expect(result.message).toContain('broken-0.yaml');
+        expect(result.message).toContain('broken-9.yaml');
+        expect(result.message).not.toContain('broken-10.yaml');
+        expect(result.message).toContain('and 5 more');
+      });
+
+      test('should pass loadConfig as second argument to discoverWorkflowsWithConfig', async () => {
+        spyDiscoverWorkflows.mockResolvedValueOnce({
+          workflows: [{ name: 'test-wf', description: 'Test', steps: [{ command: 'test' }] }],
+          errors: [],
+        });
+
+        await handleCommand(conversationWithCodebase, '/workflow list');
+
+        // Verify loadConfig function is passed as the second argument
+        expect(spyDiscoverWorkflows).toHaveBeenCalledWith(expect.any(String), expect.any(Function));
+      });
+    });
+
+    describe('/workflow reload', () => {
+      const conversationWithCodebase: Conversation = {
+        ...baseConversation,
+        codebase_id: 'codebase-123',
+      };
+
+      beforeEach(() => {
+        mockGetCodebase.mockResolvedValue({
+          id: 'codebase-123',
+          repository_url: 'https://github.com/test/repo',
+          default_cwd: '/workspace/test-repo',
+          commands: {},
+          created_at: new Date(),
+          updated_at: new Date(),
+        });
+      });
+
+      test('should show error count on reload', async () => {
+        spyDiscoverWorkflows.mockResolvedValueOnce({
+          workflows: [
+            { name: 'assist', description: 'General assistant', steps: [{ command: 'assist' }] },
+          ],
+          errors: [
+            {
+              filename: 'broken.yaml',
+              error: 'YAML parse error',
+              errorType: 'parse_error' as const,
+            },
+            {
+              filename: 'invalid.yml',
+              error: "Missing 'steps'",
+              errorType: 'validation_error' as const,
+            },
+          ],
+        });
+
+        const result = await handleCommand(conversationWithCodebase, '/workflow reload');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Discovered 1 workflow(s)');
+        expect(result.message).toContain('2 failed to load');
+        expect(result.message).toContain('broken.yaml');
+        expect(result.message).toContain('invalid.yml');
+      });
+
+      test('should show clean reload when no errors', async () => {
+        spyDiscoverWorkflows.mockResolvedValueOnce({
+          workflows: [
+            { name: 'assist', description: 'General assistant', steps: [{ command: 'assist' }] },
+          ],
+          errors: [],
+        });
+
+        const result = await handleCommand(conversationWithCodebase, '/workflow reload');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Discovered 1 workflow(s)');
+        expect(result.message).not.toContain('failed to load');
+      });
+    });
+
+    describe('/workflow run with load errors', () => {
+      const conversationWithCodebase: Conversation = {
+        ...baseConversation,
+        codebase_id: 'codebase-123',
+      };
+
+      beforeEach(() => {
+        mockGetCodebase.mockResolvedValue({
+          id: 'codebase-123',
+          repository_url: 'https://github.com/test/repo',
+          default_cwd: '/workspace/test-repo',
+          commands: {},
+          created_at: new Date(),
+          updated_at: new Date(),
+        });
+      });
+
+      test('should show load error when workflow failed to parse', async () => {
+        spyDiscoverWorkflows.mockResolvedValueOnce({
+          workflows: [],
+          errors: [
+            {
+              filename: 'fix-issue.yaml',
+              error: 'YAML parse error near line 5',
+              errorType: 'parse_error' as const,
+            },
+          ],
+        });
+
+        const result = await handleCommand(conversationWithCodebase, '/workflow run fix-issue');
+
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('failed to load');
+        expect(result.message).toContain('YAML parse error near line 5');
+      });
+
+      test('should match workflow name case-insensitively', async () => {
+        spyDiscoverWorkflows.mockResolvedValueOnce({
+          workflows: [
+            { name: 'assist', description: 'General assistant', steps: [{ command: 'assist' }] },
+          ],
+          errors: [],
+        });
+
+        const result = await handleCommand(conversationWithCodebase, '/workflow run Assist');
+
+        expect(result.success).toBe(true);
+        expect(result.workflow?.definition.name).toBe('assist');
+      });
+    });
+
+    describe('/workflow cancel', () => {
+      const conversationWithCodebase: Conversation = {
+        ...baseConversation,
+        codebase_id: 'codebase-123',
+      };
+
+      beforeEach(() => {
+        // Mock getCodebase to return a valid codebase
+        mockGetCodebase.mockResolvedValue({
+          id: 'codebase-123',
+          repository_url: 'https://github.com/test/repo',
+          default_cwd: '/workspace/test-repo',
+          commands: {},
+          created_at: new Date(),
+          updated_at: new Date(),
+        });
+      });
+
+      test('should cancel active workflow and return success message', async () => {
+        mockGetActiveWorkflowRun.mockResolvedValueOnce({
+          id: 'wf-123',
+          workflow_name: 'test-workflow',
+          conversation_id: 'conv-123',
+          status: 'running',
+          started_at: new Date(),
+          completed_at: null,
+          current_step_index: 0,
+          user_message: 'test',
+          metadata: {},
+          last_activity_at: new Date(),
+        });
+
+        const result = await handleCommand(conversationWithCodebase, '/workflow cancel');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Cancelled workflow');
+        expect(result.message).toContain('test-workflow');
+        expect(mockCancelWorkflowRun).toHaveBeenCalledWith('wf-123');
+      });
+
+      test('should return message when no active workflow exists', async () => {
+        mockGetActiveWorkflowRun.mockResolvedValueOnce(null);
+
+        const result = await handleCommand(conversationWithCodebase, '/workflow cancel');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toBe('No active workflow to cancel.');
+        expect(mockCancelWorkflowRun).not.toHaveBeenCalled();
+      });
+
+      test('should return no-active-workflow when no codebase is configured', async () => {
+        const result = await handleCommand(baseConversation, '/workflow cancel');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toBe('No active workflow to cancel.');
+      });
+    });
+
+    describe('/workflow status', () => {
+      const conversationWithCodebase: Conversation = {
+        ...baseConversation,
+        codebase_id: 'codebase-123',
+      };
+
+      beforeEach(() => {
+        // Mock getCodebase to return a valid codebase
+        mockGetCodebase.mockResolvedValue({
+          id: 'codebase-123',
+          repository_url: 'https://github.com/test/repo',
+          default_cwd: '/workspace/test-repo',
+          commands: {},
+          created_at: new Date(),
+          updated_at: new Date(),
+        });
+      });
+
+      test('should show detailed workflow status when running', async () => {
+        const startedAt = new Date(Date.now() - 2 * 60 * 1000); // 2 minutes ago
+        const lastActivity = new Date(Date.now() - 30 * 1000); // 30 seconds ago
+        mockGetActiveWorkflowRun.mockResolvedValueOnce({
+          id: 'wf-123',
+          workflow_name: 'test-workflow',
+          conversation_id: 'conv-123',
+          status: 'running',
+          started_at: startedAt,
+          completed_at: null,
+          current_step_index: 1,
+          user_message: 'test',
+          metadata: {},
+          last_activity_at: lastActivity,
+        });
+
+        const result = await handleCommand(conversationWithCodebase, '/workflow status');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Workflow: `test-workflow`');
+        expect(result.message).toContain('Status: running');
+        expect(result.message).toContain('Step: 2'); // index + 1
+        expect(result.message).toContain('Duration:');
+        expect(result.message).toContain('Last activity:');
+      });
+
+      test('should indicate when no workflow is running', async () => {
+        mockGetActiveWorkflowRun.mockResolvedValueOnce(null);
+
+        const result = await handleCommand(conversationWithCodebase, '/workflow status');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toBe('No workflow currently running.');
+      });
+
+      test('should warn about stale workflows (>15 minutes)', async () => {
+        const startedAt = new Date(Date.now() - 20 * 60 * 1000); // 20 minutes ago
+        const lastActivity = new Date(Date.now() - 20 * 60 * 1000); // 20 minutes ago
+        mockGetActiveWorkflowRun.mockResolvedValueOnce({
+          id: 'wf-stale',
+          workflow_name: 'stale-workflow',
+          conversation_id: 'conv-123',
+          status: 'running',
+          started_at: startedAt,
+          completed_at: null,
+          current_step_index: 0,
+          user_message: 'test',
+          metadata: {},
+          last_activity_at: lastActivity,
+        });
+
+        const result = await handleCommand(conversationWithCodebase, '/workflow status');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('appears stale');
+        expect(result.message).toContain('/workflow cancel');
+      });
+
+      test('should warn about slow activity (5-15 minutes)', async () => {
+        const startedAt = new Date(Date.now() - 10 * 60 * 1000); // 10 minutes ago
+        const lastActivity = new Date(Date.now() - 7 * 60 * 1000); // 7 minutes ago
+        mockGetActiveWorkflowRun.mockResolvedValueOnce({
+          id: 'wf-slow',
+          workflow_name: 'slow-workflow',
+          conversation_id: 'conv-123',
+          status: 'running',
+          started_at: startedAt,
+          completed_at: null,
+          current_step_index: 0,
+          user_message: 'test',
+          metadata: {},
+          last_activity_at: lastActivity,
+        });
+
+        const result = await handleCommand(conversationWithCodebase, '/workflow status');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Activity is slow');
+      });
+
+      test('should use started_at as fallback when last_activity_at is null', async () => {
+        const startedAt = new Date(Date.now() - 1 * 60 * 1000); // 1 minute ago
+        mockGetActiveWorkflowRun.mockResolvedValueOnce({
+          id: 'wf-new',
+          workflow_name: 'new-workflow',
+          conversation_id: 'conv-123',
+          status: 'running',
+          started_at: startedAt,
+          completed_at: null,
+          current_step_index: 0,
+          user_message: 'test',
+          metadata: {},
+          last_activity_at: null,
+        });
+
+        const result = await handleCommand(conversationWithCodebase, '/workflow status');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Workflow: `new-workflow`');
+        // Should not throw, and should show activity based on started_at
+        expect(result.message).toContain('Last activity:');
+      });
+
+      test('should handle database errors gracefully', async () => {
+        mockGetActiveWorkflowRun.mockRejectedValueOnce(new Error('Database connection error'));
+
+        const result = await handleCommand(conversationWithCodebase, '/workflow status');
+
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('Failed to retrieve workflow status');
+      });
+
+      test('should handle invalid date data gracefully', async () => {
+        mockGetActiveWorkflowRun.mockResolvedValueOnce({
+          id: 'wf-invalid',
+          workflow_name: 'invalid-dates-workflow',
+          conversation_id: 'conv-123',
+          status: 'running',
+          started_at: 'invalid-date', // Invalid date string
+          completed_at: null,
+          current_step_index: 0,
+          user_message: 'test',
+          metadata: {},
+          last_activity_at: null,
+        });
+
+        const result = await handleCommand(conversationWithCodebase, '/workflow status');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Workflow: `invalid-dates-workflow`');
+        expect(result.message).toContain('Timing data unavailable');
+      });
+    });
+
+    describe('/workflow run', () => {
+      const conversationWithCodebase: Conversation = {
+        ...baseConversation,
+        codebase_id: 'codebase-123',
+      };
+
+      beforeEach(() => {
+        mockGetCodebase.mockResolvedValue({
+          id: 'codebase-123',
+          repository_url: 'https://github.com/test/repo',
+          default_cwd: '/workspace/test-repo',
+          commands: {},
+          created_at: new Date(),
+          updated_at: new Date(),
+        });
+      });
+
+      test('should return error when no workflow name is provided', async () => {
+        const result = await handleCommand(conversationWithCodebase, '/workflow run');
+
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('Usage: /workflow run <name>');
+        expect(result.message).toContain('/workflow list');
+      });
+
+      test('should return error when workflow is not found', async () => {
+        spyDiscoverWorkflows.mockResolvedValueOnce({
+          workflows: [
+            {
+              name: 'existing-workflow',
+              description: 'An existing workflow',
+              steps: [{ command: 'assist', args: 'test' }],
+            },
+          ],
+          errors: [],
+        });
+
+        const result = await handleCommand(conversationWithCodebase, '/workflow run nonexistent');
+
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('Workflow `nonexistent` not found');
+        expect(result.message).toContain('/workflow list');
+      });
+
+      test('should return success with workflow info when workflow is found', async () => {
+        spyDiscoverWorkflows.mockResolvedValueOnce({
+          workflows: [
+            {
+              name: 'test-workflow',
+              description: 'A test workflow',
+              steps: [{ command: 'assist', args: 'do something' }],
+            },
+          ],
+          errors: [],
+        });
+
+        const result = await handleCommand(conversationWithCodebase, '/workflow run test-workflow');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Starting workflow: `test-workflow`');
+        expect(result.workflow).toBeDefined();
+        expect(result.workflow?.definition.name).toBe('test-workflow');
+        expect(result.workflow?.args).toBe('');
+      });
+
+      test('should pass arguments to workflow', async () => {
+        spyDiscoverWorkflows.mockResolvedValueOnce({
+          workflows: [
+            {
+              name: 'fix-issue',
+              description: 'Fix a GitHub issue',
+              steps: [{ command: 'assist', args: 'fix $ARGUMENTS' }],
+            },
+          ],
+          errors: [],
+        });
+
+        const result = await handleCommand(
+          conversationWithCodebase,
+          '/workflow run fix-issue #42 add dark mode'
+        );
+
+        expect(result.success).toBe(true);
+        expect(result.workflow).toBeDefined();
+        expect(result.workflow?.definition.name).toBe('fix-issue');
+        expect(result.workflow?.args).toBe('#42 add dark mode');
+      });
+
+      test('should return not-found when no codebase is configured', async () => {
+        const result = await handleCommand(baseConversation, '/workflow run test-workflow');
+
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('Workflow `test-workflow` not found');
+      });
+    });
+
+    describe('/workflow help text', () => {
+      const conversationWithCodebase: Conversation = {
+        ...baseConversation,
+        codebase_id: 'codebase-123',
+      };
+
+      beforeEach(() => {
+        mockGetCodebase.mockResolvedValue({
+          id: 'codebase-123',
+          repository_url: 'https://github.com/test/repo',
+          default_cwd: '/workspace/test-repo',
+          commands: {},
+          created_at: new Date(),
+          updated_at: new Date(),
+        });
+      });
+
+      test('should show run command in workflow usage help', async () => {
+        const result = await handleCommand(conversationWithCodebase, '/workflow invalid');
+
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('/workflow run');
+      });
+
+      test('should show status in workflow usage help', async () => {
+        const result = await handleCommand(conversationWithCodebase, '/workflow invalid');
+
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('/workflow status');
+      });
+    });
+
+    describe('/status with active workflow', () => {
+      test('should show active workflow info in status', async () => {
+        const conversation: Conversation = {
+          ...baseConversation,
+          codebase_id: null,
+          cwd: null,
+        };
+
+        const startedAt = new Date(Date.now() - 3 * 60 * 1000); // 3 minutes ago
+        const lastActivity = new Date(Date.now() - 10 * 1000); // 10 seconds ago
+        mockGetActiveWorkflowRun.mockResolvedValueOnce({
+          id: 'wf-active-123',
+          workflow_name: 'investigate-issue',
+          conversation_id: 'conv-123',
+          status: 'running',
+          started_at: startedAt,
+          completed_at: null,
+          current_step_index: 2,
+          user_message: 'test',
+          metadata: {},
+          last_activity_at: lastActivity,
+        });
+
+        const result = await handleCommand(conversation, '/status');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Active Workflow: `investigate-issue`');
+        expect(result.message).toContain('Step: 3'); // index + 1
+        expect(result.message).toContain('Cancel: `/workflow cancel`');
+      });
+
+      test('should not show workflow section when no workflow running', async () => {
+        const conversation: Conversation = {
+          ...baseConversation,
+          codebase_id: null,
+          cwd: null,
+        };
+
+        mockGetActiveWorkflowRun.mockResolvedValueOnce(null);
+
+        const result = await handleCommand(conversation, '/status');
+
+        expect(result.success).toBe(true);
+        expect(result.message).not.toContain('Active Workflow');
+      });
+
+      test('should show possibly stale warning in status when activity > 5 minutes', async () => {
+        const conversation: Conversation = {
+          ...baseConversation,
+          codebase_id: null,
+          cwd: null,
+        };
+
+        const startedAt = new Date(Date.now() - 10 * 60 * 1000); // 10 minutes ago
+        const lastActivity = new Date(Date.now() - 7 * 60 * 1000); // 7 minutes ago
+        mockGetActiveWorkflowRun.mockResolvedValueOnce({
+          id: 'wf-stale-status',
+          workflow_name: 'long-workflow',
+          conversation_id: 'conv-123',
+          status: 'running',
+          started_at: startedAt,
+          completed_at: null,
+          current_step_index: 0,
+          user_message: 'test',
+          metadata: {},
+          last_activity_at: lastActivity,
+        });
+
+        const result = await handleCommand(conversation, '/status');
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Active Workflow');
+        expect(result.message).toContain('(possibly stale)');
+      });
+
+      test('should gracefully handle workflow database errors in status', async () => {
+        const conversation: Conversation = {
+          ...baseConversation,
+          codebase_id: null,
+          cwd: null,
+        };
+
+        mockGetActiveWorkflowRun.mockRejectedValueOnce(new Error('Database connection error'));
+
+        const result = await handleCommand(conversation, '/status');
+
+        // Status should still succeed, just without workflow info
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('telegram'); // Basic info still present
+        expect(result.message).not.toContain('Active Workflow');
+      });
+
+      test('should handle invalid workflow date data gracefully in status', async () => {
+        const conversation: Conversation = {
+          ...baseConversation,
+          codebase_id: null,
+          cwd: null,
+        };
+
+        mockGetActiveWorkflowRun.mockResolvedValueOnce({
+          id: 'wf-invalid-dates',
+          workflow_name: 'corrupted-workflow',
+          conversation_id: 'conv-123',
+          status: 'running',
+          started_at: 'not-a-valid-date', // Invalid date
+          completed_at: null,
+          current_step_index: 0,
+          user_message: 'test',
+          metadata: {},
+          last_activity_at: null,
+        });
+
+        const result = await handleCommand(conversation, '/status');
+
+        expect(result.success).toBe(true);
+        // Should still show workflow name but indicate timing unavailable
+        expect(result.message).toContain('Active Workflow: `corrupted-workflow`');
+        expect(result.message).toContain('timing unavailable');
+      });
+    });
+  });
+});

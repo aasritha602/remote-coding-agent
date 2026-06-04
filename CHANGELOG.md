@@ -1,0 +1,562 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.2.12] - 2026-03-20
+
+Chat-first navigation redesign, DAG graph viewer, per-node MCP and skills, and extensive bug fixes across the web UI and workflow engine.
+
+### Added
+
+- **Chat-first layout redesign** with top-level tab navigation replacing sidebar nav (#666, #673)
+- **DAG workflow graph viewer** with split-panel layout for visual workflow inspection (#712)
+- **Per-node MCP servers** for DAG workflows — configure MCP server files per node with env var expansion (#688)
+- **Per-node skills** for DAG workflows — preload skills via AgentDefinition wrapping (#689)
+- **Default worktree isolation** for CLI workflows with auto-detected base branch (#692)
+- **Mission Control cards** with richer grouping by parent chat (#673)
+- **Tool result capture** via PostToolUse hook streamed live to Web UI
+- **Zustand state management** for workflow store, replacing manual state (#693)
+- **Welcoming empty chat state** with suppressed disconnected/no-project noise (#670)
+- Issue context details in workflow startup log events (#737)
+- Running workflow count in health endpoint (#718, #719)
+- Prerequisites section added to README quickstart
+
+### Changed
+
+- README restructured with content extracted to `/docs` directory
+- Shared executor infrastructure extracted from monolithic executor (#685)
+- Workflow discovery split into its own module for cleaner loading
+- Duplicated helpers extracted across executor, command-handler, and cleanup-service (#633)
+- Worktree-per-codebase limit removed
+- Deduplicated `setConversationDbId` pattern across adapters (#651)
+
+### Fixed
+
+- SSE race condition causing loading indicators to break after first workflow invocation
+- Tool call cards not rendering during live SSE streaming in chat (#754)
+- Standalone active workflows not grouped into shared grid (#755)
+- Conversation list not scrollable in sidebar (#747, #750)
+- Duplicate tool calls in WorkflowLogs from SSE+DB merge conflicts (#705, #720, #721)
+- Ghost DB entries in CLI isolation commands
+- Tool output lost across periodic flush in workflow logs
+- `conversationId` not URL-encoded in SSE EventSource for forge adapters (#658)
+- Claude SDK crash when invoked as root (#733)
+- Worktree sharing across conversations and web workers (#716)
+- Orphan conversation cleanup and rename error surfacing (#726)
+- Query error states missing from sidebar and context components (#727)
+- localStorage guard and background polling issues (#725)
+- Workflow builder black screen and DAG log filtering (#675)
+- Idle timeout not detecting stuck tool calls during execution (#649)
+- `commitAllChanges` failing on empty commits (#745)
+- Explicit base branch config now required for worktree creation (#686)
+- Subprocess-level retry added to CodexClient (#641)
+- Validate `cwd` query param against registered codebases (#630)
+- Server-internal paths redacted from `/api/config` response (#632)
+- SQLite conversations index missing `WHERE deleted_at IS NULL` (#629)
+
+## [0.2.11] - 2026-03-16
+
+Git workflow and release automation.
+
+### Added
+
+- **Dev branch workflow** — `dev` is now the working branch; `main` is the release branch. All feature work branches off `dev` (#684)
+- **`/release` skill** — stack-agnostic release automation that generates changelog entries, bumps version, and creates a PR to main
+
+### Changed
+
+- GitHub default branch changed from `main` to `dev`
+
+## [0.2.10] - 2026-03-16
+
+CLI-Web observability overhaul, comprehensive test coverage, and per-node hooks.
+
+### Added
+
+- **CLI-Web observability overhaul** — DAG visualization, cancel support, metadata display, and progress tracking across CLI and Web UI
+- **Per-node SDK hooks** for DAG workflows — attach static hook callbacks to individual Claude nodes for tool control and context injection (#634)
+- **Multi-layer transient error retry** for SDK subprocess crashes with exponential backoff (#639)
+- **Comprehensive test coverage** across all packages — postgres adapter, clone handler, orchestrator agent, error formatter, API routes (#645)
+- **Windows test compatibility** — resolved 33 Windows-specific test failures (#644)
+
+### Changed
+
+- Tool call persistence decoupled from web adapter for cleaner architecture (#642, #652)
+- Loop and DAG executors now emit structured SSE events for live tool cards (#656)
+
+### Fixed
+
+- Loading indicator race condition and workflow tool call duration display (#654, #655, #657)
+- DAG node cancel detection during streaming and UTC timestamp elapsed time
+- Idle timeout excluded from post-loop cancel classification
+- Flaky message-cache test caused by `Date.now()` drift
+
+## [0.2.9] - 2026-03-13
+
+DAG hardening, security fixes, validate-pr workflow, and worktree lifecycle management.
+
+### Added
+
+- **`archon complete <branch>` command** for worktree lifecycle cleanup — removes worktree + local/remote branches (#601)
+- **`--json` flag for `workflow list`** — machine-readable workflow output (#594)
+- **`archon-validate-pr` workflow** with per-node idle timeout support (#635)
+- **Typed SessionMetadata** with Zod validation for safer metadata handling (#600)
+- **`persistSession: false`** in ClaudeClient to avoid disk pollution from session transcripts (#626)
+- **DAG workflow for GitHub issue resolution** with structured node pipeline
+
+### Changed
+
+- Claude Agent SDK updated to v0.2.74 (#625)
+
+### Fixed
+
+- **Shell injection via `$nodeId.output` in bash nodes** — output is now properly escaped (#591)
+- DAG `when:` parse errors now fail-closed (skip node) instead of fail-open (#590)
+- Unknown `$nodeId.output` refs warn instead of silently returning empty string (#593)
+- Isolation resolver no longer swallows errors or leaks partial state (#597)
+- `extractOwnerRepo` no longer silently produces `undefined` path segments (#592)
+- Chat stuck states after failed message send (#578, #589)
+- DAG node events properly wired to frontend (#577, #602)
+- Worktree creation no longer moves canonical repo HEAD (#572)
+- Conversation DELETE/PATCH now use platform ID instead of internal DB ID (#575)
+- DAG workflow duration computed once for consistency (#570, #573)
+- SSE gaps from ordered lock events and retract preserving tool calls (#581)
+- Sidebar delete now clears selection and guards localStorage (#582)
+- Git fetch errors classified in syncRepository (#574)
+- `DATABASE_URL` loaded from `~/.archon/.env` for CLI/server parity
+- API returns 400 when `conversationId` is provided in POST `/api/conversations` (#595)
+
+## [0.2.8] - 2026-03-06
+
+Skills system overhaul and workshop documentation.
+
+### Added
+
+- **Archon-dev skill** with routing to 10 specialized cookbooks (research, plan, implement, review, debug, commit, PR, issue)
+- **Rulecheck skill** — autonomous agent that scans for CLAUDE.md rule violations, creates PRs with fixes, and notifies via Slack
+- **Triage skill** — upgraded from command to skill with custom agent for GitHub issue labeling
+- **Save-task-list skill** — upgraded from command to skill with SessionStart hook for task restoration
+- **Replicate-issue skill** for systematic GitHub issue reproduction
+- **Workshop documentation** — part 1 and part 2 guides, combined rundown, and feature coverage matrix
+
+### Changed
+
+- Default AI assistant switched from Codex to Claude
+- Skills upgraded from `.claude/commands` to `.claude/skills` with dedicated directories
+
+## [0.2.7] - 2026-02-26
+
+Monorepo deep extraction and visual workflow builder.
+
+### Added
+
+- **Visual workflow builder** with React Flow for drag-and-drop workflow creation (#471)
+- **AI-generated conversation titles** + CLI-to-Web UI integration (#515)
+- **Workflow Command Center** — unified dashboard for cross-project workflow observability with pagination and filtering
+- **`@archon/paths` package** extracted from `@archon/core` — path resolution and logger with zero internal deps (#483)
+- **`@archon/git` package** extracted from `@archon/core` — git operations with branded types (#492)
+- **`@archon/isolation` package** extracted from `@archon/core` — worktree isolation with provider abstraction (#492)
+- **`@archon/adapters` package** extracted from `@archon/server` — platform adapters for Slack, Telegram, GitHub, Discord (#499)
+- **`@archon/workflows` package** extracted from `@archon/core` — workflow engine with loader, router, executor, DAG (#507)
+
+### Changed
+
+- Backward-compat re-exports removed from `@archon/core` — use direct package imports (#512)
+
+### Fixed
+
+- Workflow dispatch history loss, cancel, and streaming UX (#475, #480)
+- Workflow summary duplicate on chat navigation (#490)
+- Text buffer flushed before workflow_dispatch SSE events (#491, #498)
+- SQLite adapter RETURNING test fixture (#508)
+- Mock restoration in 3 test files to prevent cross-file pollution (#509, #510)
+- Windows path fixes for Archon directories
+
+## [0.2.6] - 2026-02-21
+
+DAG workflow engine, orchestrator agent, and per-node tool restrictions.
+
+### Added
+
+- **DAG workflow engine** with parallel execution, conditional branching, and `$nodeId.output` substitution (#450)
+- **Orchestrator agent** that routes natural language to workflows and passes prompts through (#452)
+- **Per-node and per-step tool restrictions** — `allowed_tools` and `denied_tools` for Claude nodes (#454)
+- **Workflow builder backend APIs** (Phase A) — validate, fetch, save, and delete workflows (#471)
+- **Session retention policy** for automatic cleanup of old sessions (#306)
+- **Failed workflow resume** from prior artifacts on same branch (#440)
+
+### Changed
+
+- Claude Agent SDK upgraded to 0.2.45 and Codex SDK to 0.104.0 (#448)
+- Workflow step lifecycle logs promoted from debug to info (#469)
+
+### Fixed
+
+- Router bypass when AI uses tools instead of `/invoke-workflow` (#449)
+- Cancelled workflow status handled in frontend (#458)
+- Workflows always run in isolated worktree regardless of registration method (#457)
+- `--branch` and `--no-worktree` conflict in CLI (#545)
+- `/invoke-workflow` chunk suppressed before streaming to frontend (#486)
+- Idle timeout added to streaming loops to prevent executor hang (#552)
+- Codex model access errors surfaced with actionable guidance (#438)
+
+## [0.2.5] - 2026-02-17
+
+Web UI launch, structured logging, and major stabilization.
+
+### Added
+
+- **Archon Web UI** — React frontend with SSE streaming, workflow events, and conversation management
+- **Pino structured logging** replacing console.log across all packages (#388)
+- **Project-centric `~/.archon/` layout** — workspaces organized by `owner/repo` (#382)
+- **Session deactivation reasons** stored in database for audit trail (#303, #385)
+- **Remote branch cleanup** when PR is merged
+- **Workflow log duration, tokens, and validation events** (#417)
+- **Save-task-list command** for persisting task lists across sessions
+
+### Changed
+
+- `~/.archon/` restructured to project-centric layout (#382)
+- Database command templates deprecated in favor of filesystem commands (#425)
+- SQLite-first documentation with Postgres as optional (#418)
+- `transitionSession` wrapped in database transaction for atomicity (#408)
+- Codex SDK bumped to 0.101.0
+
+### Fixed
+
+- `.env` resolution in worktrees with credential error guidance (#404)
+- CLI picking up `DATABASE_URL` from target repo `.env` (#389)
+- PRs targeting wrong base branch instead of configured one (#387)
+- Client error handling and GitHub self-triggering (#223, #240, #407)
+- Handler bugs: JSON parsing, dotenv worktree, error messages (#392-#395, #406)
+- Model selection and Codex options wiring (#428)
+- SQLite busy timeout to prevent database locks (#418, #420)
+- Workflow load errors and router failures surfaced to users (#410)
+- WorkflowInvoker crash from workflows API type mismatch (#436)
+- `getCodebaseCommands()` returning mutable reference (#379, #384)
+
+## [0.2.4] - 2026-02-05
+
+SQLite as default database and simplified CLI setup.
+
+### Added
+
+- **SQLite as default database** — zero-config setup with `~/.archon/archon.db`, no PostgreSQL required
+- **Simplified CLI setup** — streamlined first-run experience on macOS/Linux
+
+### Fixed
+
+- Combined SQL schema syntax error (extra comma)
+- Post-install configuration for Ubuntu VPS deployments
+
+## [0.2.3] - 2026-01-31
+
+Archon CLI skill, workflow routing improvements, and configuration fixes.
+
+### Added
+
+- **Archon CLI skill** for Claude Code — run workflows from within Claude Code sessions (#331, #332, #333)
+- **Interactive setup wizard** and config editor for the Archon skill
+- **`/workflow run` command** for direct workflow invocation from CLI
+- **`archon-plan-to-merge` workflow** for end-to-end plan execution (#346)
+- **Workflow error visibility** — `/workflow list` and `/workflow reload` show per-file load errors (#260, #263, #264)
+- **Case-insensitive workflow routing** — router falls back to case-insensitive match (#263)
+
+### Changed
+
+- Workflow artifacts standardized with workflow-scoped paths (#352)
+- Resilient workflow loading — one broken YAML no longer aborts loading all workflows (#260)
+- `baseBranch` config option wired up for worktree creation (#330, #334)
+
+### Fixed
+
+- Config parse errors surfaced to users instead of silently failing (#284, #286)
+- Workflow router prioritizes user intent over context (#365)
+- Issue context passed to workflows for non-slash commands (#215)
+- Cross-platform path splitting for worktree isolation (#245)
+- WorktreeProvider error handling and silent failures (#276)
+- Router error feedback with available workflow names (#263)
+- Metadata serialization failure when `github_context` present (#262)
+- Consecutive unknown errors tracked in workflow executor (#259)
+- Thread inheritance error handling with logging and tests (#269)
+- Isolation environments partial index replaces full unique constraint (#239)
+
+## [0.2.2] - 2026-01-22
+
+Documentation improvements and bug fixes.
+
+### Added
+
+- **CLI documentation** - User guide and developer guide with architecture diagrams (#326)
+- **Private repo installation guide** using `gh` CLI for authenticated cloning
+- **Manual release process** documentation for when GitHub Actions unavailable
+
+### Changed
+
+- **Repository ownership** migrated from `raswonders` to `dynamous-community`
+
+### Fixed
+
+- Dockerfile monorepo workspace structure for proper package resolution
+
+## [0.2.1] - 2026-01-21
+
+Server migration to Hono and CLI binary distribution infrastructure.
+
+### Added
+
+- **CLI binary distribution** - Standalone binaries for macOS/Linux with curl install and Homebrew formula (#325)
+- **Bundled defaults** - Commands and workflows embedded at compile time for binary builds (#325)
+- **Runtime default loading** - Load default commands/workflows at runtime instead of copying on clone (#324)
+- **Default opt-out** - Config options `loadDefaultCommands` and `loadDefaultWorkflows` (#324)
+- **Version command enhancements** - Shows platform, build type (binary/source), and database type (#325)
+
+### Changed
+
+- **Express to Hono migration** - Replaced Express with Hono for improved performance and Bun integration (#318)
+- **Default port** changed from 3000 to 3090
+- **ESLint zero-warnings policy** enforced in CI (#316)
+- **CLAUDE.md consolidation** - Removed duplications and streamlined documentation (#317)
+
+## [0.2.0] - 2026-01-21
+
+Monorepo restructure introducing the CLI package for local workflow execution.
+
+### Added
+
+- **Monorepo structure** with `@archon/core`, `@archon/server`, and `@archon/cli` packages (#311)
+- **CLI entry point** with `workflow list`, `workflow run`, and `version` commands (#313)
+- **Database abstraction layer** supporting both PostgreSQL and SQLite (#314)
+- **SQLite auto-detection** - uses `~/.archon/archon.db` when `DATABASE_URL` not set (#314)
+- **Isolation commands** - `isolation list` and `isolation cleanup` for worktree management (#313)
+
+### Fixed
+
+- Surface git utility errors instead of swallowing silently (#292)
+
+## [0.1.6] - 2026-01-19
+
+Provider selection and session audit trail.
+
+### Added
+
+- **Config-based provider selection** for workflows - choose Claude or Codex per workflow (#283)
+- **Session state machine** with immutable sessions for full audit trail (#302)
+- **Workflow status visibility** - track running workflows per conversation (#256)
+- Codex sandbox/network settings and progress logging (#290)
+
+### Changed
+
+- Comprehensive isolation module code review (#274)
+
+### Fixed
+
+- Stale workspace: sync before worktree creation (#287)
+- Add defaults subdirectory to command search paths (#289)
+
+## [0.1.5] - 2026-01-18
+
+Major stability release with comprehensive bug fixes and test coverage.
+
+### Added
+
+- **Worktree-aware automatic port allocation** for parallel development (#178)
+- **GitHub thread history** - fetch previous PR/issue comments as context (#185)
+- **Cloud deployment support** for `with-db` profile (#134)
+- Integration tests for orchestrator workflow routing (#181)
+- Concurrent workflow detection tests (#179)
+- Comprehensive AI error handling tests for workflow executor (#176)
+
+### Changed
+
+- Deep orchestrator code review refactor (#265)
+- Improve error handling and code clarity in server entry point (#257)
+
+### Fixed
+
+- Workflows should only load from `.archon/workflows/` (#200)
+- PR worktrees use actual branch for same-repo PRs (#238)
+- GitHub adapter parameter bug causes clone failures (#209)
+- Auto-detect Claude auth when `CLAUDE_USE_GLOBAL_AUTH` not set (#236)
+- Worktree provider cleans up branches when worktrees are deleted (#222)
+- Extract port utilities to prevent test conflicts with running server (#251)
+- Workflows ensure artifacts committed before completing (#203)
+- Worktree creation fails when orphan directory exists (#208)
+- Add logging to detect silent updateConversation failures (#235)
+- Auto-sync `.archon` folder to worktrees before workflow discovery (#219)
+- Consolidate startup messages into single workflow start comment (#177)
+- Show repo identifier instead of server filesystem path (#175)
+- Check for existing PR before creating new one (#195)
+- Use empty Slack token placeholders in .env.example (#249)
+
+## [0.1.4] - 2026-01-15
+
+Developer experience improvements and worktree stability.
+
+### Added
+
+- **Auto-copy default commands/workflows** on `/clone` (#243)
+- **Pre-commit hook** to prevent formatting drift (#229)
+- **Claude global auth** - `CLAUDE_USE_GLOBAL_AUTH` for SDK built-in authentication (#228)
+
+### Changed
+
+- Update README with accurate command reference and new features (#242)
+
+### Fixed
+
+- Copy `.archon` directory to worktrees by default (#210)
+- Stale workflow cleanup and defense-in-depth error handling (#237)
+- Cleanup service handles missing worktree directories gracefully (#207)
+- Worktree limit blocks workflow execution instead of falling back to main (#197)
+- Bot self-triggering on own comments (#202)
+- Remove unnecessary String() calls in workflow db operations (#182)
+
+## [0.1.3] - 2026-01-13
+
+Workflow engine improvements with autonomous execution and parallel steps.
+
+### Added
+
+- **Ralph-style autonomous iteration loops** for plan-until-done execution (#168)
+- **Parallel block execution** for workflows - run multiple steps concurrently (#217)
+- **Workflow router** with platform context for intelligent intent detection (#170)
+- **Emoji status indicators** for workflow messages (#160)
+- Tests for logger filesystem error handling (#133)
+
+### Changed
+
+- Make `WorkflowDefinition.steps` readonly for immutability (#136)
+
+### Fixed
+
+- Detect and block concurrent workflow execution (#196)
+- RouterContext not populated for non-slash commands on GitHub (#173)
+- Workflow executor missing GitHub issue context (#212)
+- Skip step notification for single-step workflows (#159)
+- Remove redundant workflow completion message on GitHub (#162)
+- Add message length handling for GitHub adapter (#163)
+- Use code formatting for workflow/command names (#161)
+
+## [0.1.2] - 2026-01-07
+
+Introduction of the YAML-based workflow engine.
+
+### Added
+
+- **Workflow engine** for multi-step AI orchestration with YAML definitions (#108)
+- Improve workflow router to always invoke a workflow (#135)
+
+### Changed
+
+- Improve error handling in workflow engine (#150)
+
+### Fixed
+
+- Add ConversationLock to GitHub webhook handler (#142)
+- Bot no longer responds to @mentions in issue/PR descriptions (#143)
+- Copy git-ignored files to worktrees (#145)
+- `/repo <name>` fails due to owner/repo folder structure mismatch (#148)
+- Load workflows from conversation.cwd instead of server cwd (#149)
+- Revert to Bun native YAML parser and add Windows CI (#141)
+- Wrap platform.sendMessage calls in try-catch in executor (#132)
+- Cloud database pooler idle disconnects gracefully (#118)
+
+## [0.1.1] - 2025-12-17
+
+Isolation architecture overhaul and Bun runtime migration.
+
+### Added
+
+- **Bun runtime migration** - replaced Node.js/npm/Jest with Bun (#85)
+- **Unified isolation environment architecture** with provider abstraction (#87, #92)
+- **Scheduled cleanup service** for stale worktree environments (#94)
+- **Worktree limits** with user feedback (#98)
+- **Force-thread response model** for Discord (#93)
+- **Archon distribution config** and `~/.archon/` directory structure (#101)
+- User feedback messages for GitHub worktree operations (#90)
+- Required SDK options for permissions and system prompt (#91)
+- Test coverage for PR worktree creation (#77)
+
+### Changed
+
+- Drop legacy isolation columns in favor of new architecture (#99)
+- Use `isolation_env_id` with fallback to `worktree_path` (#88)
+
+### Fixed
+
+- Fork PR support in worktree creation (#76)
+- Multi-repository path collision bug (#78)
+- Status command displays `isolation_env_id` (#89)
+- Worktree path collision for repos with same name (#106)
+
+## [0.1.0] - 2025-12-08
+
+Initial release of the Remote Agentic Coding Platform.
+
+### Added
+
+- **Platform Adapters**
+  - Telegram adapter with streaming support and markdown formatting
+  - Slack adapter with Socket Mode for real-time messaging (#73)
+  - Discord adapter with thread support
+  - GitHub adapter with webhook integration for issues and PRs (#43)
+  - Test adapter for HTTP-based integration testing
+
+- **AI Assistant Clients**
+  - Claude Code SDK integration with session persistence
+  - Codex SDK integration as alternative AI assistant
+
+- **Core Features**
+  - PostgreSQL persistence for conversations, codebases, and sessions
+  - Generic command system with user-defined markdown commands
+  - Variable substitution ($1, $2, $ARGUMENTS, $PLAN)
+  - Worktree isolation per conversation for parallel development (#43)
+  - Session resume capability across restarts
+
+- **Workflow Commands** (exp-piv-loop)
+  - `/plan` - Deep implementation planning with codebase analysis
+  - `/implement` - Execute implementation plans
+  - `/commit` - Quick commits with natural language targeting
+  - `/create-pr` - Create PRs from current branch
+  - `/merge-pr` - Merge PRs with rebase handling
+  - `/review-pr` - Comprehensive PR code review
+  - `/rca` - Root cause analysis for issues
+  - `/fix-rca` - Implement fixes from RCA reports
+  - `/prd` - Product requirements documents
+  - `/worktree` - Parallel branch development
+  - `/worktree-cleanup` - Clean up merged worktrees
+  - `/router` - Natural language intent detection (#59)
+
+- **Platform Features**
+  - Configurable streaming modes (stream/batch) per platform
+  - Platform-specific authorization (whitelist users)
+  - Configurable GitHub bot mention via environment variable (#66)
+
+- **Developer Experience**
+  - ESLint 9 with flat config and Prettier integration
+  - Jest test framework with mocks
+  - Docker Compose for local development
+  - Builtin command templates (configurable via LOAD_BUILTIN_COMMANDS)
+
+### Fixed
+
+- Shared worktree cleanup preventing duplicate removal errors (#72)
+- Case-sensitive bot mention detection in GitHub adapter
+- PR review to checkout actual PR branch instead of creating new branch (#48)
+- Template commands treated as documentation (#35, #63)
+- Auto-load commands in /clone like /repo does (#55)
+- /status and /repos codebase active state inconsistency (#60)
+- WORKSPACE_PATH configuration to avoid nested repos (#37, #54)
+- Shorten displayed paths in worktree and status messages (#33, #45)
+- Create worktrees retroactively for legacy conversations (#56)
+
+### Security
+
+- Use commit SHA for reproducible PR reviews (#52, #75)
+- Add retry logic to GitHub API calls for transient network failures (#64)
